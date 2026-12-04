@@ -1,5 +1,6 @@
 #include "WebWallpaperWin32.hpp"
 #include "AudioSpectrumWin32.hpp"
+#include "DiagLog.hpp"
 #include "Utils/Logging.h"
 
 #include <windows.h>
@@ -58,6 +59,9 @@ constexpr GUID kIidNavCompleted = {
 };
 constexpr GUID kIidCapturePreview = {
     0x697e05e9, 0x3d8f, 0x45fa, { 0x96, 0xf4, 0x8f, 0xfe, 0x1e, 0xde, 0xda, 0xf5 }
+};
+constexpr GUID kIidProcessFailed = {
+    0x79e0aea4, 0x990b, 0x42d9, { 0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1 }
 };
 
 constexpr UINT WM_WPE_RESIZE     = WM_APP + 1;
@@ -574,32 +578,151 @@ std::wstring LocateEmbeddedWebView2Dll() {
     return {};
 }
 
-void CleanupStaleTempUserDataDirs(const std::wstring& tempRoot, DWORD currentPid) {
-    std::error_code ec;
+bool SampleRgbaBlackCheck(const uint8_t* rgba, uint32_t w, uint32_t h, int& outMaxRgb, int& outAvgLuma) {
+    outMaxRgb  = 0;
+    outAvgLuma = 0;
+    if (! rgba || w == 0 || h == 0) return true;
+    constexpr uint32_t kGrid   = 8;
+    int64_t            lumaSum = 0;
+    int                samples = 0;
+    for (uint32_t gy = 0; gy < kGrid; ++gy) {
+        uint32_t y = std::min(h - 1, (gy * h) / kGrid + h / (kGrid * 2));
+        for (uint32_t gx = 0; gx < kGrid; ++gx) {
+            uint32_t       x = std::min(w - 1, (gx * w) / kGrid + w / (kGrid * 2));
+            const uint8_t* p = rgba + (static_cast<std::size_t>(y) * w + x) * 4u;
+            int            r = p[0];
+            int            g = p[1];
+            int            b = p[2];
+            int            m = std::max(r, std::max(g, b));
+            if (m > outMaxRgb) outMaxRgb = m;
+            lumaSum += (r * 77 + g * 150 + b * 29) >> 8;
+            ++samples;
+        }
+    }
+    outAvgLuma = samples > 0 ? static_cast<int>(lumaSum / samples) : 0;
+    return outMaxRgb <= 4;
+}
+
+bool IsProcessStillAliveWin32(DWORD pid, DWORD& outOpenErr) {
+    outOpenErr   = 0;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (! hProc) {
+        outOpenErr = GetLastError();
+        // ERROR_ACCESS_DENIED means the process is alive at a higher integrity level / different token.
+        return outOpenErr == ERROR_ACCESS_DENIED;
+    }
+    DWORD code  = 0;
+    bool  alive = (GetExitCodeProcess(hProc, &code) && code == STILL_ACTIVE);
+    CloseHandle(hProc);
+    return alive;
+}
+
+// Pure Win32 recursive directory deletion that avoids MinGW libstdc++ std::filesystem::remove_all
+// concurrent-deletion hangs, never traverses NTFS junctions/reparse points, and clears read-only flags.
+bool RemoveDirectoryTreeWin32(const std::wstring& dirPath, int depth = 0) {
+    if (dirPath.empty() || depth > 16) return false;
+
+    DWORD attrs = GetFileAttributesW(dirPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return true; // already gone
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return RemoveDirectoryW(dirPath.c_str()) != FALSE;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+            SetFileAttributesW(dirPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        }
+        return DeleteFileW(dirPath.c_str()) != FALSE;
+    }
+
+    std::wstring search = dirPath;
+    if (search.back() != L'\\' && search.back() != L'/') search.push_back(L'\\');
+    std::wstring pattern = search + L"*";
+
+    WIN32_FIND_DATAW fd {};
+    HANDLE           hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring child = search + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                    RemoveDirectoryW(child.c_str());
+                else
+                    DeleteFileW(child.c_str());
+            } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                RemoveDirectoryTreeWin32(child, depth + 1);
+            } else {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0) {
+                    SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                }
+                DeleteFileW(child.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+        SetFileAttributesW(dirPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
+    return RemoveDirectoryW(dirPath.c_str()) != FALSE;
+}
+
+void CleanupStaleTempUserDataDirsWin32(const std::wstring& tempRoot, DWORD currentPid) {
+    // Non-blocking named mutex so at most one renderer process cleans stale folders at a time.
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\LcdFusion_WpeTempCleanup");
+    if (hMutex) {
+        DWORD wait = WaitForSingleObject(hMutex, 0);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+            CloseHandle(hMutex);
+            return;
+        }
+    }
+
+    std::wstring base = tempRoot;
+    if (! base.empty() && base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+    std::wstring pattern = base + L"LcdFusion_WpeWebView2_*";
+
     const std::wstring prefix = L"LcdFusion_WpeWebView2_";
-    for (const auto& entry : std::filesystem::directory_iterator(tempRoot, ec)) {
-        if (! entry.is_directory(ec)) continue;
-        std::wstring name = entry.path().filename().wstring();
-        if (name.rfind(prefix, 0) != 0) continue;
-        std::wstring pidStr = name.substr(prefix.size());
-        DWORD        pid    = 0;
-        try {
-            pid = static_cast<DWORD>(std::stoul(pidStr));
-        } catch (...) {
-            continue;
-        }
-        if (pid == 0 || pid == currentPid) continue;
-        bool   alive = false;
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (hProc) {
-            DWORD code = 0;
-            if (GetExitCodeProcess(hProc, &code) && code == STILL_ACTIVE) alive = true;
-            CloseHandle(hProc);
-        }
-        if (! alive) {
-            std::error_code remEc;
-            std::filesystem::remove_all(entry.path(), remEc);
-        }
+    WIN32_FIND_DATAW   fd {};
+    HANDLE             hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+            std::wstring name = fd.cFileName;
+            if (name.rfind(prefix, 0) != 0) continue;
+            std::wstring pidStr = name.substr(prefix.size());
+            DWORD        pid    = 0;
+            try {
+                pid = static_cast<DWORD>(std::stoul(pidStr));
+            } catch (...) {
+                continue;
+            }
+            if (pid == 0 || pid == currentPid) continue;
+            DWORD openErr = 0;
+            if (! IsProcessStillAliveWin32(pid, openErr)) {
+                std::wstring fullPath = base + name;
+                DIAG_INFO("WebView2", "AsyncCleanup removing stale dir for pid=%lu (openErr=%lu) path=\"%s\"",
+                          static_cast<unsigned long>(pid),
+                          static_cast<unsigned long>(openErr),
+                          WideToUtf8(fullPath.c_str()).c_str());
+                RemoveDirectoryTreeWin32(fullPath);
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    if (hMutex) {
+        ReleaseMutex(hMutex);
+        CloseHandle(hMutex);
+    }
+}
+
+void StartAsyncCleanupStaleTempUserDataDirs(std::wstring tempRoot, DWORD currentPid) {
+    try {
+        std::thread([root = std::move(tempRoot), currentPid]() {
+            CleanupStaleTempUserDataDirsWin32(root, currentPid);
+        }).detach();
+    } catch (...) {
     }
 }
 
@@ -628,6 +751,7 @@ struct WebWallpaperWin32::Impl {
     std::atomic<bool>     open { false };
     std::atomic<bool>     closing { false };
     std::atomic<bool>     paused { false };
+    std::atomic<bool>     workerExited { false };
     std::atomic<int>      fitMode { 0 };
     std::atomic<uint32_t> width { 480 };
     std::atomic<uint32_t> height { 480 };
@@ -673,8 +797,8 @@ struct WebWallpaperWin32::Impl {
     std::atomic<bool>    audioPending { false };
     std::chrono::steady_clock::time_point lastAudioPush {};
 
-    // STA-thread-only state
-    HWND                                      hwnd { nullptr };
+    // STA-thread-only state (hwnd is atomic because main thread reads it for PostMessageW/Close)
+    std::atomic<HWND>                         hwnd { nullptr };
     HMODULE                                   webViewModule { nullptr };
     ICoreWebView2Environment*                 env { nullptr };
     ICoreWebView2Controller*                  controller { nullptr };
@@ -691,6 +815,14 @@ struct WebWallpaperWin32::Impl {
     std::chrono::steady_clock::time_point     lastAckSentTime {};
     bool                                      pendingAck { false };
     int                                       pendingAckSessionId { 0 };
+    EventRegistrationToken                    processFailedToken {};
+    bool                                      hasProcessFailedToken { false };
+    std::chrono::steady_clock::time_point     openedAt {};
+    uint64_t                                  screencastFrames { 0 };
+    uint64_t                                  fallbackCaptures { 0 };
+    uint64_t                                  aspectDrops { 0 };
+    bool                                      loggedFirstNonBlack { false };
+    bool                                      loggedBlackStreak { false };
 
     static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_CREATE) {
@@ -751,7 +883,7 @@ struct WebWallpaperWin32::Impl {
         initCv.notify_all();
     }
 
-    void StoreDecodedRgba(const uint8_t* rgba, uint32_t srcW, uint32_t srcH) {
+    void StoreDecodedRgba(const uint8_t* rgba, uint32_t srcW, uint32_t srcH, const char* sourceTag = "unknown") {
         if (! rgba || srcW == 0 || srcH == 0) return;
         const uint32_t dstW = width.load();
         const uint32_t dstH = height.load();
@@ -764,7 +896,37 @@ struct WebWallpaperWin32::Impl {
             double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
             double expAspect = static_cast<double>(expW) / static_cast<double>(expH);
             if (std::abs(srcAspect - expAspect) / expAspect > 0.12) {
+                ++aspectDrops;
+                if (aspectDrops <= 5) {
+                    DIAG_WARN("WebView2", "Dropped %s frame due to aspect mismatch: src=%ux%u exp=%ux%u dst=%ux%u fit=%d",
+                              sourceTag, srcW, srcH, expW, expH, dstW, dstH, fitMode.load());
+                }
                 return;
+            }
+        }
+
+        if (! loggedFirstNonBlack || latestGen == 0) {
+            int  maxRgb   = 0;
+            int  avgLuma  = 0;
+            bool allBlack = SampleRgbaBlackCheck(rgba, srcW, srcH, maxRgb, avgLuma);
+            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - openedAt)
+                                 .count();
+            if (latestGen == 0) {
+                DIAG_INFO("WebView2", "First decoded frame (%s): src=%ux%u dst=%ux%u allBlack=%d maxRgb=%d avgLuma=%d elapsedMs=%lld",
+                          sourceTag, srcW, srcH, dstW, dstH, allBlack ? 1 : 0, maxRgb, avgLuma,
+                          static_cast<long long>(elapsedMs));
+            }
+            if (! allBlack) {
+                loggedFirstNonBlack = true;
+                DIAG_INFO("WebView2", "First NON-BLACK frame (%s): src=%ux%u maxRgb=%d avgLuma=%d elapsedMs=%lld",
+                          sourceTag, srcW, srcH, maxRgb, avgLuma, static_cast<long long>(elapsedMs));
+            } else if (! loggedBlackStreak && elapsedMs >= 10000) {
+                loggedBlackStreak = true;
+                DIAG_WARN("WebView2", "Still ALL-BLACK frames after 10s (%s): src=%ux%u maxRgb=%d avgLuma=%d scFrames=%llu fbCaptures=%llu",
+                          sourceTag, srcW, srcH, maxRgb, avgLuma,
+                          static_cast<unsigned long long>(screencastFrames),
+                          static_cast<unsigned long long>(fallbackCaptures));
             }
         }
 
@@ -779,9 +941,10 @@ struct WebWallpaperWin32::Impl {
     }
 
     void StartScreencast() {
-        if (! webView || paused.load() || closing.load()) return;
+        if (! webView || paused.load() || closing.load() || screencastActive) return;
         uint32_t w = 0, h = 0;
         ComputeViewportSize(w, h);
+        DIAG_INFO("WebView2", "StartScreencast max=%ux%u paused=%d", w, h, paused.load() ? 1 : 0);
         nlohmann::json params = {
             { "format", "jpeg" },
             { "quality", 90 },
@@ -794,7 +957,13 @@ struct WebWallpaperWin32::Impl {
                                        &kIidCdpMethod, HRESULT, LPCWSTR>(
             [this](HRESULT hr, LPCWSTR /*res*/) -> HRESULT {
                 if (FAILED(hr)) {
+                    DIAG_ERROR("WebView2", "Page.startScreencast failed: hr=0x%08lX", static_cast<unsigned long>(hr));
                     LOG_ERROR("WebView2 Page.startScreencast failed: 0x%08lX", static_cast<unsigned long>(hr));
+                    if (hr != E_INVALIDARG) {
+                        screencastActive = false;
+                    }
+                } else {
+                    DIAG_INFO("WebView2", "Page.startScreencast OK");
                 }
                 return S_OK;
             });
@@ -804,9 +973,10 @@ struct WebWallpaperWin32::Impl {
     }
 
     void StopScreencast() {
-        if (hwnd) KillTimer(hwnd, 2);
+        if (HWND h = hwnd.load()) KillTimer(h, 2);
         pendingAck = false;
         if (! webView || ! screencastActive) return;
+        DIAG_INFO("WebView2", "StopScreencast");
         auto* cb = new ComHandler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
                                   &kIidCdpMethod, HRESULT, LPCWSTR>(
             [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; });
@@ -827,7 +997,7 @@ struct WebWallpaperWin32::Impl {
     }
 
     void OnStaScreencastAckTimer() {
-        if (hwnd) KillTimer(hwnd, 2);
+        if (HWND h = hwnd.load()) KillTimer(h, 2);
         if (! pendingAck || closing.load() || paused.load()) {
             pendingAck = false;
             return;
@@ -856,7 +1026,14 @@ struct WebWallpaperWin32::Impl {
                                   &kIidCapturePreview, HRESULT>(
             [this, stream](HRESULT hr) -> HRESULT {
                 captureInFlight = false;
-                if (SUCCEEDED(hr) && ! closing.load()) {
+                ++fallbackCaptures;
+                if (FAILED(hr)) {
+                    if (fallbackCaptures <= 5) {
+                        DIAG_WARN("WebView2", "CapturePreview fallback #%llu failed: hr=0x%08lX",
+                                  static_cast<unsigned long long>(fallbackCaptures),
+                                  static_cast<unsigned long>(hr));
+                    }
+                } else if (! closing.load()) {
                     STATSTG stat {};
                     if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0 &&
                         stat.cbSize.QuadPart < 32 * 1024 * 1024) {
@@ -869,10 +1046,26 @@ struct WebWallpaperWin32::Impl {
                             int      w = 0, h = 0, ch = 0;
                             stbi_uc* rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(read), &w, &h, &ch, 4);
                             if (rgba) {
-                                StoreDecodedRgba(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+                                if (fallbackCaptures <= 3) {
+                                    int  maxRgb   = 0;
+                                    int  avgLuma  = 0;
+                                    bool allBlack = SampleRgbaBlackCheck(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h), maxRgb, avgLuma);
+                                    DIAG_INFO("WebView2", "CapturePreview fallback #%llu: %dx%d bytes=%lu allBlack=%d maxRgb=%d avgLuma=%d",
+                                              static_cast<unsigned long long>(fallbackCaptures),
+                                              w, h, static_cast<unsigned long>(read), allBlack ? 1 : 0, maxRgb, avgLuma);
+                                }
+                                StoreDecodedRgba(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h), "CapturePreview");
                                 stbi_image_free(rgba);
+                            } else if (fallbackCaptures <= 5) {
+                                DIAG_WARN("WebView2", "CapturePreview fallback #%llu stbi decode failed (bytes=%lu)",
+                                          static_cast<unsigned long long>(fallbackCaptures),
+                                          static_cast<unsigned long>(read));
                             }
                         }
+                    } else if (fallbackCaptures <= 5) {
+                        DIAG_WARN("WebView2", "CapturePreview fallback #%llu returned empty stream (size=%llu)",
+                                  static_cast<unsigned long long>(fallbackCaptures),
+                                  static_cast<unsigned long long>(stat.cbSize.QuadPart));
                     }
                 }
                 stream->Release();
@@ -882,6 +1075,7 @@ struct WebWallpaperWin32::Impl {
         HRESULT hr = webView->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, stream, cb);
         cb->Release();
         if (FAILED(hr)) {
+            DIAG_WARN("WebView2", "CapturePreview invoke failed: hr=0x%08lX", static_cast<unsigned long>(hr));
             captureInFlight = false;
             stream->Release();
         }
@@ -911,8 +1105,9 @@ struct WebWallpaperWin32::Impl {
                     stbi_uc* rgba = stbi_load_from_memory(
                         encoded.data(), static_cast<int>(encoded.size()), &w, &h, &ch, 4);
                     if (rgba) {
+                        ++screencastFrames;
                         lastScreencastFrameTime = std::chrono::steady_clock::now();
-                        StoreDecodedRgba(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+                        StoreDecodedRgba(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h), "Screencast");
                         stbi_image_free(rgba);
                     }
                 }
@@ -929,13 +1124,14 @@ struct WebWallpaperWin32::Impl {
                                                  : std::chrono::duration_cast<std::chrono::milliseconds>(
                                                        now - lastAckSentTime)
                                                        .count();
-                if (elapsedMs >= minPeriodMs || ! hwnd) {
+                HWND h = hwnd.load();
+                if (elapsedMs >= minPeriodMs || ! h) {
                     SendScreencastAckNow(sessionId);
                 } else {
                     UINT delayMs        = static_cast<UINT>(std::max<int64_t>(1, minPeriodMs - elapsedMs));
                     pendingAckSessionId = sessionId;
                     pendingAck          = true;
-                    SetTimer(hwnd, 2, delayMs, nullptr);
+                    SetTimer(h, 2, delayMs, nullptr);
                 }
             }
         } catch (const std::exception& ex) {
@@ -975,12 +1171,13 @@ struct WebWallpaperWin32::Impl {
     }
 
     void OnStaResize(uint32_t w, uint32_t h) {
+        DIAG_INFO("WebView2", "OnStaResize %ux%u (fit=%d paused=%d)", w, h, fitMode.load(), paused.load() ? 1 : 0);
         width.store(w);
         height.store(h);
         uint32_t vpW = 0, vpH = 0;
         ComputeViewportSize(vpW, vpH);
-        if (hwnd) {
-            SetWindowPos(hwnd, nullptr, -32000, -32000, static_cast<int>(vpW), static_cast<int>(vpH),
+        if (HWND h = hwnd.load()) {
+            SetWindowPos(h, nullptr, -32000, -32000, static_cast<int>(vpW), static_cast<int>(vpH),
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if (controller) {
@@ -1021,6 +1218,8 @@ struct WebWallpaperWin32::Impl {
     }
 
     void OnStaSetPaused(bool isPaused) {
+        DIAG_INFO("WebView2", "OnStaSetPaused(%d) webView=%d screencastActive=%d",
+                  isPaused ? 1 : 0, webView ? 1 : 0, screencastActive ? 1 : 0);
         if (! webView) return;
         std::wstring script = isPaused
                                   ? L"if(window.__wpeSetPaused){window.__wpeSetPaused(true);}"
@@ -1028,7 +1227,7 @@ struct WebWallpaperWin32::Impl {
         webView->ExecuteScript(script.c_str(), nullptr);
         if (isPaused) {
             StopScreencast();
-        } else {
+        } else if (! screencastActive) {
             StartScreencast();
         }
     }
@@ -1058,9 +1257,9 @@ struct WebWallpaperWin32::Impl {
     }
 
     void OnStaCleanupAndQuit() {
-        if (hwnd) {
-            KillTimer(hwnd, 1);
-            KillTimer(hwnd, 2);
+        if (HWND h = hwnd.load()) {
+            KillTimer(h, 1);
+            KillTimer(h, 2);
         }
         StopScreencast();
         if (screencastReceiver) {
@@ -1074,6 +1273,10 @@ struct WebWallpaperWin32::Impl {
             controller = nullptr;
         }
         if (webView) {
+            if (hasProcessFailedToken) {
+                webView->remove_ProcessFailed(processFailedToken);
+                hasProcessFailedToken = false;
+            }
             webView->Release();
             webView = nullptr;
         }
@@ -1081,19 +1284,22 @@ struct WebWallpaperWin32::Impl {
             env->Release();
             env = nullptr;
         }
-        if (hwnd) {
-            DestroyWindow(hwnd);
-            hwnd = nullptr;
+        if (HWND h = hwnd.exchange(nullptr)) {
+            DestroyWindow(h);
         }
         PostQuitMessage(0);
     }
 
     void OnControllerCreated(HRESULT hr, ICoreWebView2Controller* ctrl) {
+        DIAG_INFO("WebView2", "OnControllerCreated hr=0x%08lX ctrl=%p closing=%d",
+                  static_cast<unsigned long>(hr), static_cast<void*>(ctrl), closing.load() ? 1 : 0);
         if (FAILED(hr) || ! ctrl || closing.load()) {
+            if (ctrl) ctrl->Close();
             std::ostringstream oss;
             oss << "WebView2 controller creation failed (HRESULT 0x" << std::hex << static_cast<unsigned long>(hr) << ")";
+            DIAG_ERROR("WebView2", "%s", oss.str().c_str());
             SignalInitResult(false, oss.str(), "WEBVIEW2_INIT_FAILED");
-            PostQuitMessage(0);
+            OnStaCleanupAndQuit();
             return;
         }
 
@@ -1145,9 +1351,29 @@ struct WebWallpaperWin32::Impl {
             HRESULT mapHr = wv3->SetVirtualHostNameToFolderMapping(
                 L"wallpaper.local", wallpaperDirWide.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
             if (FAILED(mapHr)) {
+                DIAG_ERROR("WebView2", "SetVirtualHostNameToFolderMapping failed: 0x%08lX", static_cast<unsigned long>(mapHr));
                 LOG_ERROR("WebView2 SetVirtualHostNameToFolderMapping failed: 0x%08lX", static_cast<unsigned long>(mapHr));
             }
             wv3->Release();
+        }
+
+        // Diagnostic hook for Chromium browser / GPU / renderer process crashes (very common on lock screen)
+        {
+            auto* pfHandler = new ComHandler<ICoreWebView2ProcessFailedEventHandler,
+                                             &kIidProcessFailed, ICoreWebView2*,
+                                             ICoreWebView2ProcessFailedEventArgs*>(
+                [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                    COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                    if (args) args->get_ProcessFailedKind(&kind);
+                    DIAG_ERROR("WebView2", "ProcessFailed event! kind=%d (%s)",
+                               static_cast<int>(kind),
+                               DiagDescribeProcessContext().c_str());
+                    return S_OK;
+                });
+            if (SUCCEEDED(webView->add_ProcessFailed(pfHandler, &processFailedToken))) {
+                hasProcessFailedToken = true;
+            }
+            pfHandler->Release();
         }
 
         // Inject Wallpaper Engine Web API shim + initial properties before document scripts execute
@@ -1181,7 +1407,17 @@ struct WebWallpaperWin32::Impl {
         auto* navHandler = new ComHandler<ICoreWebView2NavigationCompletedEventHandler,
                                           &kIidNavCompleted, ICoreWebView2*,
                                           ICoreWebView2NavigationCompletedEventArgs*>(
-            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
+            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                BOOL                       isSuccess = FALSE;
+                COREWEBVIEW2_WEB_ERROR_STATUS webErr = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                if (args) {
+                    args->get_IsSuccess(&isSuccess);
+                    args->get_WebErrorStatus(&webErr);
+                }
+                DIAG_INFO("WebView2", "NavigationCompleted isSuccess=%d webErr=%d paused=%d screencastActive=%d scFrames=%llu",
+                          isSuccess ? 1 : 0, static_cast<int>(webErr),
+                          paused.load() ? 1 : 0, screencastActive ? 1 : 0,
+                          static_cast<unsigned long long>(screencastFrames));
                 if (! closing.load()) {
                     std::string cachedSensors;
                     {
@@ -1204,11 +1440,13 @@ struct WebWallpaperWin32::Impl {
         navHandler->Release();
 
         // Fallback timer for completely static web pages (every 600ms if no screencast frame)
-        SetTimer(hwnd, 1, 600, nullptr);
+        if (HWND h = hwnd.load()) SetTimer(h, 1, 600, nullptr);
 
         StartScreencast();
+        DIAG_INFO("WebView2", "Navigating to \"%s\"", WideToUtf8(entryUrlWide.c_str()).c_str());
         HRESULT navHr = webView->Navigate(entryUrlWide.c_str());
         if (FAILED(navHr)) {
+            DIAG_ERROR("WebView2", "Navigate failed: hr=0x%08lX", static_cast<unsigned long>(navHr));
             SignalInitResult(false, "WebView2 Navigate failed", "WEBVIEW2_INIT_FAILED");
             OnStaCleanupAndQuit();
             return;
@@ -1219,9 +1457,12 @@ struct WebWallpaperWin32::Impl {
     }
 
     void OnEnvCreated(HRESULT hr, ICoreWebView2Environment* createdEnv) {
+        DIAG_INFO("WebView2", "OnEnvCreated hr=0x%08lX env=%p closing=%d",
+                  static_cast<unsigned long>(hr), static_cast<void*>(createdEnv), closing.load() ? 1 : 0);
         if (FAILED(hr) || ! createdEnv || closing.load()) {
             std::ostringstream oss;
             oss << "WebView2 environment creation failed (HRESULT 0x" << std::hex << static_cast<unsigned long>(hr) << ")";
+            DIAG_ERROR("WebView2", "%s", oss.str().c_str());
             SignalInitResult(false, oss.str(), "WEBVIEW2_INIT_FAILED");
             PostQuitMessage(0);
             return;
@@ -1235,7 +1476,7 @@ struct WebWallpaperWin32::Impl {
                 OnControllerCreated(cHr, ctrl);
                 return S_OK;
             });
-        HRESULT r = env->CreateCoreWebView2Controller(hwnd, ctrlHandler);
+        HRESULT r = env->CreateCoreWebView2Controller(hwnd.load(), ctrlHandler);
         ctrlHandler->Release();
         if (FAILED(r)) {
             SignalInitResult(false, "CreateCoreWebView2Controller call failed", "WEBVIEW2_INIT_FAILED");
@@ -1244,6 +1485,23 @@ struct WebWallpaperWin32::Impl {
     }
 
     void WorkerMain() {
+        struct ExitFlagGuard {
+            std::atomic<bool>& flag;
+            ~ExitFlagGuard() { flag.store(true); }
+        } exitGuard { workerExited };
+
+        try {
+            WorkerMainBody();
+        } catch (const std::exception& ex) {
+            DIAG_ERROR("WebView2", "WorkerMain uncaught std::exception: %s", ex.what());
+            SignalInitResult(false, std::string("WebView2 worker exception: ") + ex.what(), "WEBVIEW2_INIT_FAILED");
+        } catch (...) {
+            DIAG_ERROR("WebView2", "WorkerMain uncaught unknown exception");
+            SignalInitResult(false, "WebView2 worker unknown exception", "WEBVIEW2_INIT_FAILED");
+        }
+    }
+
+    void WorkerMainBody() {
         workerThreadId.store(GetCurrentThreadId());
 
         HRESULT comHr = OleInitialize(nullptr);
@@ -1263,7 +1521,7 @@ struct WebWallpaperWin32::Impl {
 
         uint32_t initVpW = 0, initVpH = 0;
         ComputeViewportSize(initVpW, initVpH);
-        hwnd = CreateWindowExW(
+        HWND createdHwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             kClsName,
             L"LcdFusion WebView2 Host",
@@ -1276,25 +1534,25 @@ struct WebWallpaperWin32::Impl {
             nullptr,
             GetModuleHandleW(nullptr),
             this);
-        if (! hwnd) {
+        hwnd.store(createdHwnd);
+        if (! createdHwnd) {
             SignalInitResult(false, "Failed to create offscreen WebView2 host window", "WEBVIEW2_INIT_FAILED");
             OleUninitialize();
             return;
         }
 
         BOOL cloak = TRUE;
-        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        HRESULT cloakHr = DwmSetWindowAttribute(createdHwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        ShowWindow(createdHwnd, SW_SHOWNOACTIVATE);
 
         // Unique per-PID user data directory in %TEMP% so multi-screen Web wallpapers never collide;
-        // also sweep any stale folders left behind by previously exited/killed renderer instances.
+        // sweep stale folders asynchronously under a non-blocking mutex so WebView2 init is never blocked.
         wchar_t tempBuf[MAX_PATH] = {};
         GetTempPathW(MAX_PATH, tempBuf);
         const DWORD selfPid = GetCurrentProcessId();
-        CleanupStaleTempUserDataDirs(tempBuf, selfPid);
+        StartAsyncCleanupStaleTempUserDataDirs(std::wstring(tempBuf), selfPid);
         userDataDir = std::wstring(tempBuf) + L"LcdFusion_WpeWebView2_" + std::to_wstring(selfPid);
-        std::error_code ec;
-        std::filesystem::create_directories(userDataDir, ec);
+        CreateDirectoryW(userDataDir.c_str(), nullptr);
 
         std::wstring browserArgs =
             L"--force-device-scale-factor=1 "
@@ -1307,6 +1565,9 @@ struct WebWallpaperWin32::Impl {
             browserArgs += L" --use-adapter-luid=" + std::to_wstring(adapterLuidHigh) +
                            L"," + std::to_wstring(adapterLuidLow);
         }
+        DIAG_INFO("WebView2", "WorkerMain hwnd=%p cloakHr=0x%08lX vp=%ux%u userDataDir=\"%s\" args=\"%s\"",
+                  static_cast<void*>(createdHwnd), static_cast<unsigned long>(cloakHr), initVpW, initVpH,
+                  WideToUtf8(userDataDir.c_str()).c_str(), WideToUtf8(browserArgs.c_str()).c_str());
         auto* envOpts = new SimpleEnvOptions(browserArgs);
 
         auto* envHandler = new ComHandler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
@@ -1338,8 +1599,7 @@ struct WebWallpaperWin32::Impl {
             if (dllPath.empty()) {
                 envHandler->Release();
                 envOpts->Release();
-                DestroyWindow(hwnd);
-                hwnd = nullptr;
+                if (HWND h = hwnd.exchange(nullptr)) DestroyWindow(h);
                 SignalInitResult(false,
                                  "Microsoft Edge WebView2 Runtime not found on this machine",
                                  "WEBVIEW2_NOT_FOUND");
@@ -1351,8 +1611,7 @@ struct WebWallpaperWin32::Impl {
             if (! webViewModule) {
                 envHandler->Release();
                 envOpts->Release();
-                DestroyWindow(hwnd);
-                hwnd = nullptr;
+                if (HWND h = hwnd.exchange(nullptr)) DestroyWindow(h);
                 SignalInitResult(false,
                                  "Failed to load EmbeddedBrowserWebView.dll",
                                  "WEBVIEW2_INIT_FAILED");
@@ -1365,8 +1624,7 @@ struct WebWallpaperWin32::Impl {
             if (! pfnInternal) {
                 envHandler->Release();
                 envOpts->Release();
-                DestroyWindow(hwnd);
-                hwnd = nullptr;
+                if (HWND h = hwnd.exchange(nullptr)) DestroyWindow(h);
                 SignalInitResult(false,
                                  "CreateWebViewEnvironmentWithOptionsInternal export not found",
                                  "WEBVIEW2_INIT_FAILED");
@@ -1375,7 +1633,10 @@ struct WebWallpaperWin32::Impl {
             }
 
             // runtimeType = 0 (Installed Evergreen WebView2 Runtime)
+            DIAG_INFO("WebView2", "Bootstrapping via EmbeddedBrowserWebView.dll: \"%s\"", WideToUtf8(dllPath.c_str()).c_str());
             createHr = pfnInternal(true, 0, userDataDir.c_str(), envOpts, envHandler);
+        } else {
+            DIAG_INFO("WebView2", "Bootstrapping via WebView2Loader.dll ok (hr=0x%08lX)", static_cast<unsigned long>(createHr));
         }
 
         envHandler->Release();
@@ -1384,8 +1645,8 @@ struct WebWallpaperWin32::Impl {
         if (FAILED(createHr)) {
             std::ostringstream oss;
             oss << "WebView2 bootstrap failed (HRESULT 0x" << std::hex << static_cast<unsigned long>(createHr) << ")";
-            DestroyWindow(hwnd);
-            hwnd = nullptr;
+            DIAG_ERROR("WebView2", "%s", oss.str().c_str());
+            if (HWND h = hwnd.exchange(nullptr)) DestroyWindow(h);
             SignalInitResult(false, oss.str(), "WEBVIEW2_INIT_FAILED");
             OleUninitialize();
             return;
@@ -1398,9 +1659,8 @@ struct WebWallpaperWin32::Impl {
             DispatchMessageW(&msg);
         }
 
-        if (hwnd) {
-            DestroyWindow(hwnd);
-            hwnd = nullptr;
+        if (HWND h = hwnd.exchange(nullptr)) {
+            DestroyWindow(h);
         }
         if (webViewModule) {
             // Keep EmbeddedBrowserWebView.dll loaded until process exit to avoid Chromium teardown races
@@ -1408,19 +1668,18 @@ struct WebWallpaperWin32::Impl {
         }
         OleUninitialize();
 
-        // Best-effort cleanup of per-process temporary WebView2 user-data directory
+        // Best-effort cleanup of per-process temporary WebView2 user-data directory using Win32 API
         if (! userDataDir.empty()) {
             for (int attempt = 0; attempt < 3; ++attempt) {
-                std::error_code remEc;
-                std::filesystem::remove_all(userDataDir, remEc);
-                if (! std::filesystem::exists(userDataDir, remEc)) break;
+                RemoveDirectoryTreeWin32(userDataDir);
+                if (GetFileAttributesW(userDataDir.c_str()) == INVALID_FILE_ATTRIBUTES) break;
                 Sleep(120);
             }
         }
     }
 };
 
-WebWallpaperWin32::WebWallpaperWin32(): m_impl(std::make_unique<Impl>()) {}
+WebWallpaperWin32::WebWallpaperWin32(): m_impl(std::make_shared<Impl>()) {}
 WebWallpaperWin32::~WebWallpaperWin32() { Close(); }
 
 void WebWallpaperWin32::SetFrameConsumer(FrameConsumer consumer) {
@@ -1429,9 +1688,10 @@ void WebWallpaperWin32::SetFrameConsumer(FrameConsumer consumer) {
 
 void WebWallpaperWin32::SetFitMode(int fitMode) {
     if (! m_impl) return;
-    int clamped = (fitMode == 1 || fitMode == 2) ? fitMode : 0;
-    if (m_impl->fitMode.exchange(clamped) != clamped && m_impl->open.load() && m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd,
+    int  clamped = (fitMode == 1 || fitMode == 2) ? fitMode : 0;
+    HWND h       = m_impl->hwnd.load();
+    if (m_impl->fitMode.exchange(clamped) != clamped && m_impl->open.load() && h) {
+        PostMessageW(h,
                      WM_WPE_RESIZE,
                      static_cast<WPARAM>(m_impl->width.load()),
                      static_cast<LPARAM>(m_impl->height.load()));
@@ -1441,8 +1701,9 @@ void WebWallpaperWin32::SetFitMode(int fitMode) {
 void WebWallpaperWin32::SetTargetFps(uint32_t fps) {
     if (! m_impl) return;
     uint32_t clamped = std::clamp<uint32_t>(fps, 1u, 60u);
-    if (m_impl->targetFps.exchange(clamped) != clamped && m_impl->open.load() && m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd, WM_WPE_FPS, static_cast<WPARAM>(clamped), 0);
+    HWND     h       = m_impl->hwnd.load();
+    if (m_impl->targetFps.exchange(clamped) != clamped && m_impl->open.load() && h) {
+        PostMessageW(h, WM_WPE_FPS, static_cast<WPARAM>(clamped), 0);
     }
 }
 
@@ -1465,6 +1726,12 @@ bool WebWallpaperWin32::Open(const std::string& wallpaperDirUtf8, const std::str
     m_impl->closing.store(false);
     m_impl->open.store(false);
     m_impl->paused.store(false);
+    m_impl->openedAt            = std::chrono::steady_clock::now();
+    m_impl->screencastFrames    = 0;
+    m_impl->fallbackCaptures    = 0;
+    m_impl->aspectDrops         = 0;
+    m_impl->loggedFirstNonBlack = false;
+    m_impl->loggedBlackStreak   = false;
     m_impl->width.store(std::clamp<uint32_t>(width, 64, 2048));
     m_impl->height.store(std::clamp<uint32_t>(height, 64, 2048));
     m_impl->initialPropsJson = initialPropsJson;
@@ -1489,13 +1756,16 @@ bool WebWallpaperWin32::Open(const std::string& wallpaperDirUtf8, const std::str
         m_impl->deliveredGen = 0;
     }
 
-    m_impl->workerThread = std::thread([this]() { m_impl->WorkerMain(); });
+    m_impl->workerExited.store(false);
+    auto implRef         = m_impl;
+    m_impl->workerThread = std::thread([implRef]() { implRef->WorkerMain(); });
 
     std::unique_lock<std::mutex> lk(m_impl->initMutex);
     bool signaled = m_impl->initCv.wait_for(
-        lk, std::chrono::seconds(15), [this]() { return m_impl->initDone; });
+        lk, std::chrono::seconds(15), [implRef]() { return implRef->initDone; });
     if (! signaled) {
         lk.unlock();
+        DIAG_ERROR("WebView2", "Open() timed out after 15s waiting for WebView2 initialization");
         outError = "Timed out initializing WebView2 runtime";
         outCode  = "WEBVIEW2_INIT_FAILED";
         Close();
@@ -1518,8 +1788,8 @@ bool WebWallpaperWin32::Resize(uint32_t width, uint32_t height) {
     if (! m_impl || ! m_impl->open.load()) return false;
     uint32_t w = std::clamp<uint32_t>(width, 64, 2048);
     uint32_t h = std::clamp<uint32_t>(height, 64, 2048);
-    if (m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd, WM_WPE_RESIZE, static_cast<WPARAM>(w), static_cast<LPARAM>(h));
+    if (HWND wnd = m_impl->hwnd.load()) {
+        PostMessageW(wnd, WM_WPE_RESIZE, static_cast<WPARAM>(w), static_cast<LPARAM>(h));
     }
     return true;
 }
@@ -1530,8 +1800,8 @@ void WebWallpaperWin32::SetProperties(const std::string& changedPropsJson) {
         std::lock_guard<std::mutex> lk(m_impl->cmdMutex);
         m_impl->pendingPropsJson = changedPropsJson;
     }
-    if (m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd, WM_WPE_PROPS, 0, 0);
+    if (HWND wnd = m_impl->hwnd.load()) {
+        PostMessageW(wnd, WM_WPE_PROPS, 0, 0);
     }
 }
 
@@ -1542,16 +1812,16 @@ void WebWallpaperWin32::SetSensors(const std::string& sensorsJson) {
         m_impl->lastSensorsJson    = sensorsJson;
         m_impl->pendingSensorsJson = sensorsJson;
     }
-    if (m_impl->open.load() && m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd, WM_WPE_SENSORS, 0, 0);
+    if (HWND wnd = m_impl->hwnd.load(); m_impl->open.load() && wnd) {
+        PostMessageW(wnd, WM_WPE_SENSORS, 0, 0);
     }
 }
 
 void WebWallpaperWin32::SetPaused(bool paused) {
     if (! m_impl) return;
     m_impl->paused.store(paused);
-    if (m_impl->open.load() && m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd, WM_WPE_PAUSED, paused ? 1 : 0, 0);
+    if (HWND wnd = m_impl->hwnd.load(); m_impl->open.load() && wnd) {
+        PostMessageW(wnd, WM_WPE_PAUSED, paused ? 1 : 0, 0);
     }
 }
 
@@ -1574,8 +1844,8 @@ void WebWallpaperWin32::FeedAudioSpectrum(const AudioSpectrumData& audio) {
             m_impl->pendingAudio128[64 + i] = audio.right64[i];
         }
     }
-    if (m_impl->hwnd) {
-        PostMessageW(m_impl->hwnd, WM_WPE_AUDIO, 0, 0);
+    if (HWND wnd = m_impl->hwnd.load()) {
+        PostMessageW(wnd, WM_WPE_AUDIO, 0, 0);
     } else {
         m_impl->audioPending.store(false);
     }
@@ -1612,13 +1882,51 @@ void WebWallpaperWin32::Close() {
     m_impl->open.store(false);
 
     if (m_impl->workerThread.joinable()) {
-        if (m_impl->hwnd) {
-            PostMessageW(m_impl->hwnd, WM_WPE_CLOSE, 0, 0);
+        HWND wnd = m_impl->hwnd.load();
+        if (wnd) {
+            PostMessageW(wnd, WM_WPE_CLOSE, 0, 0);
         } else {
             DWORD tid = m_impl->workerThreadId.load();
             if (tid != 0) PostThreadMessageW(tid, WM_QUIT, 0, 0);
         }
-        m_impl->workerThread.join();
+
+        // Bounded wait so a hung STA/WebView2 call can never deadlock Close() or Open() timeout recovery.
+        constexpr int kWaitBudgetMs = 3000;
+        constexpr int kStepMs       = 20;
+        bool          postedClose   = (wnd != nullptr);
+        for (int waited = 0; waited < kWaitBudgetMs && ! m_impl->workerExited.load(); waited += kStepMs) {
+            if (! postedClose) {
+                HWND lateWnd = m_impl->hwnd.load();
+                if (lateWnd) {
+                    PostMessageW(lateWnd, WM_WPE_CLOSE, 0, 0);
+                    postedClose = true;
+                }
+            }
+            Sleep(kStepMs);
+        }
+
+        if (m_impl->workerExited.load()) {
+            m_impl->workerThread.join();
+        } else {
+            DIAG_ERROR("WebView2", "Close(): workerThread did not exit within %dms; detaching to prevent deadlock",
+                       kWaitBudgetMs);
+            m_impl->workerThread.detach();
+
+            // Allocate a fresh Impl preserving configuration so subsequent Open() never races with the detached thread.
+            auto fresh             = std::make_shared<Impl>();
+            fresh->frameConsumer   = m_impl->frameConsumer;
+            fresh->fitMode.store(m_impl->fitMode.load());
+            fresh->targetFps.store(m_impl->targetFps.load());
+            fresh->useAdapterLuid  = m_impl->useAdapterLuid;
+            fresh->adapterLuidHigh = m_impl->adapterLuidHigh;
+            fresh->adapterLuidLow  = m_impl->adapterLuidLow;
+            {
+                std::lock_guard<std::mutex> lk(m_impl->cmdMutex);
+                fresh->lastSensorsJson = m_impl->lastSensorsJson;
+            }
+            m_impl = std::move(fresh);
+            return;
+        }
     }
     m_impl->workerThreadId.store(0);
 }

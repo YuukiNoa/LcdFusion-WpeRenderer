@@ -1,5 +1,6 @@
 #include "RendererEngine.hpp"
 #include "AudioSpectrumWin32.hpp"
+#include "DiagLog.hpp"
 #include "SceneScriptEngine.hpp"
 #include "TextLayerRenderer.hpp"
 #include "VideoPlayerWin32.hpp"
@@ -60,33 +61,59 @@ wallpaper::FillMode ToWallpaperFillMode(int fitMode) {
 }
 
 void CleanupStaleTempVideoTexFiles(const std::wstring& tempRoot, DWORD currentPid) {
-    std::error_code    ec;
-    const std::wstring prefix = L"LcdFusion_WpeTexVid_";
-    for (const auto& entry : std::filesystem::directory_iterator(tempRoot, ec)) {
-        if (! entry.is_regular_file(ec)) continue;
-        std::wstring name = entry.path().filename().wstring();
-        if (name.rfind(prefix, 0) != 0) continue;
-        auto rest = name.substr(prefix.size());
-        auto sep  = rest.find(L'_');
-        if (sep == std::wstring::npos) continue;
-        DWORD pid = 0;
-        try {
-            pid = static_cast<DWORD>(std::stoul(rest.substr(0, sep)));
-        } catch (...) {
-            continue;
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\LcdFusion_WpeTexVidCleanup");
+    if (hMutex) {
+        DWORD wait = WaitForSingleObject(hMutex, 0);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+            CloseHandle(hMutex);
+            return;
         }
-        if (pid == 0 || pid == currentPid) continue;
-        bool   alive = false;
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (hProc) {
-            DWORD code = 0;
-            if (GetExitCodeProcess(hProc, &code) && code == STILL_ACTIVE) alive = true;
-            CloseHandle(hProc);
-        }
-        if (! alive) {
-            std::error_code remEc;
-            std::filesystem::remove(entry.path(), remEc);
-        }
+    }
+
+    std::wstring base = tempRoot;
+    if (! base.empty() && base.back() != L'\\' && base.back() != L'/') base.push_back(L'\\');
+    std::wstring       pattern = base + L"LcdFusion_WpeTexVid_*";
+    const std::wstring prefix  = L"LcdFusion_WpeTexVid_";
+    WIN32_FIND_DATAW   fd {};
+    HANDLE             hFind = FindFirstFileW(pattern.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            std::wstring name = fd.cFileName;
+            if (name.rfind(prefix, 0) != 0) continue;
+            auto rest = name.substr(prefix.size());
+            auto sep  = rest.find(L'_');
+            if (sep == std::wstring::npos) continue;
+            DWORD pid = 0;
+            try {
+                pid = static_cast<DWORD>(std::stoul(rest.substr(0, sep)));
+            } catch (...) {
+                continue;
+            }
+            if (pid == 0 || pid == currentPid) continue;
+            bool   alive   = false;
+            HANDLE hProc   = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            DWORD  openErr = hProc ? 0 : GetLastError();
+            if (hProc) {
+                DWORD code = 0;
+                if (GetExitCodeProcess(hProc, &code) && code == STILL_ACTIVE) alive = true;
+                CloseHandle(hProc);
+            } else if (openErr == ERROR_ACCESS_DENIED) {
+                alive = true;
+            }
+            if (! alive) {
+                std::wstring fullPath = base + name;
+                DIAG_INFO("Cleanup", "Removing stale video-tex temp file for pid=%lu (openErr=%lu)",
+                          static_cast<unsigned long>(pid), static_cast<unsigned long>(openErr));
+                DeleteFileW(fullPath.c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    if (hMutex) {
+        ReleaseMutex(hMutex);
+        CloseHandle(hMutex);
     }
 }
 
@@ -725,6 +752,9 @@ bool RendererEngine::Load(const LoadRequest& req, std::string& outError, std::st
             m_activeLuidLow  = dxgiLuidLow;
             m_activeGpuName  = dxgiGpuName;
         }
+        DIAG_INFO("Engine", "Load wpType=\"%s\" entry=\"%s\" hasPreferredDxgi=%d gpu=\"%s\" luid=%d:%u",
+                  wpType.c_str(), entryFile.c_str(), hasPreferredDxgi ? 1 : 0,
+                  dxgiGpuName.c_str(), dxgiLuidHigh, dxgiLuidLow);
 
         // ---- Native Video Wallpaper Path (Windows Media Foundation x64) ----
         if (wpType == "video") {

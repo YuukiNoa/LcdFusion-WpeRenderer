@@ -1,3 +1,4 @@
+#include "DiagLog.hpp"
 #include "RendererEngine.hpp"
 #include "ShmWriter.hpp"
 
@@ -344,22 +345,42 @@ void DisableProcessPowerThrottling() {
 }
 
 int RunIpcMode(const std::string& pipeBaseName) {
+    lcdfusion_wpe::DiagInit();
+    DIAG_INFO("Main", "RunIpcMode start: pipeBase=\"%s\" %s",
+              pipeBaseName.c_str(),
+              lcdfusion_wpe::DiagDescribeProcessContext().c_str());
+
     HANDLE hPipeIn = INVALID_HANDLE_VALUE;
     if (! pipeBaseName.empty()) {
+        auto        t0      = std::chrono::steady_clock::now();
         std::string inPath  = "\\\\.\\pipe\\" + pipeBaseName + "_in";
         std::string outPath = "\\\\.\\pipe\\" + pipeBaseName + "_out";
         hPipeIn             = OpenNamedPipeWithRetry(inPath, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
         if (hPipeIn == INVALID_HANDLE_VALUE) {
-            std::fprintf(stderr, "Failed to open IPC input pipe: %s (err=%lu)\n", inPath.c_str(), GetLastError());
+            DWORD err = GetLastError();
+            DIAG_ERROR("Main", "Failed to open IPC input pipe: %s (err=%lu)", inPath.c_str(), err);
+            std::fprintf(stderr, "Failed to open IPC input pipe: %s (err=%lu)\n", inPath.c_str(), err);
             return 3;
         }
         g_pipeOut = OpenNamedPipeWithRetry(outPath, FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE);
         if (g_pipeOut == INVALID_HANDLE_VALUE) {
-            std::fprintf(stderr, "Failed to open IPC output pipe: %s (err=%lu)\n", outPath.c_str(), GetLastError());
+            DWORD err = GetLastError();
+            DIAG_ERROR("Main", "Failed to open IPC output pipe: %s (err=%lu)", outPath.c_str(), err);
+            std::fprintf(stderr, "Failed to open IPC output pipe: %s (err=%lu)\n", outPath.c_str(), err);
             CloseHandle(hPipeIn);
             return 3;
         }
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        DIAG_INFO("Main", "IPC pipes connected in %lld ms", static_cast<long long>(ms));
     }
+
+    lcdfusion_wpe::DiagSetIpcSink([](const char* level, const std::string& message) {
+        EmitJson({
+            { "event", "log" },
+            { "level", level ? level : "INFO" },
+            { "message", message },
+        });
+    });
 
     std::mutex              cmdMutex;
     std::condition_variable cmdCv;
@@ -506,13 +527,19 @@ int RunIpcMode(const std::string& pipeBaseName) {
                 }
                 targetFps   = req.fps;
 
+                DIAG_INFO("Main", "CMD load: dir=\"%s\" size=%ux%u fps=%u fit=%s shm=\"%s\" gpuName=\"%s\" hasLuid=%d",
+                          req.dir.c_str(), req.width, req.height, req.fps, req.fitMode.c_str(),
+                          req.shmName.c_str(), req.gpu.name.c_str(), req.gpu.hasLuid ? 1 : 0);
+
                 std::string err, code;
                 if (! shm.Open(req.shmName, req.width, req.height, err)) {
+                    DIAG_ERROR("Main", "shm.Open failed: %s", err.c_str());
                     EmitError("SHM_OPEN_FAILED", err);
                     continue;
                 }
 
                 if (! engine.Load(req, err, code)) {
+                    DIAG_ERROR("Main", "engine.Load failed [%s]: %s", code.c_str(), err.c_str());
                     shm.SetState(lcdfusion_wpe::kShmStateError);
                     EmitError(code.empty() ? "LOAD_FAILED" : code, err);
                     continue;
@@ -526,6 +553,8 @@ int RunIpcMode(const std::string& pipeBaseName) {
 
                 // Render initial frame immediately so host has valid pixels right after ready
                 engine.RenderFrame(1.0 / static_cast<double>(targetFps));
+                DIAG_INFO("Main", "CMD load ready: backend=\"%s\" gpu=\"%s\"",
+                          engine.BackendName().c_str(), engine.ActiveGpuName().c_str());
                 EmitReady(req.width, req.height, engine.BackendName(), engine.ActiveGpuName());
             } else if (cmd == "resize") {
                 uint32_t    newW    = ClampDim(msg.value("width", static_cast<int>(engine.Width())), 480);
@@ -535,9 +564,13 @@ int RunIpcMode(const std::string& pipeBaseName) {
                 std::string newFit  = msg.value("fit", "");
                 targetFps           = newFps;
 
+                DIAG_INFO("Main", "CMD resize: %ux%u fps=%u fit=%s shm=\"%s\"",
+                          newW, newH, newFps, newFit.c_str(), newShm.c_str());
+
                 std::string err;
                 if (! newShm.empty()) {
                     if (! shm.Open(newShm, newW, newH, err)) {
+                        DIAG_ERROR("Main", "resize shm.Open failed: %s", err.c_str());
                         EmitError("SHM_OPEN_FAILED", err);
                         continue;
                     }
@@ -548,6 +581,7 @@ int RunIpcMode(const std::string& pipeBaseName) {
                         engine.SetFitMode(newFit);
                     }
                     if (! engine.Resize(newW, newH, err)) {
+                        DIAG_ERROR("Main", "resize engine.Resize failed: %s", err.c_str());
                         shm.SetState(lcdfusion_wpe::kShmStateError);
                         EmitError("RESIZE_FAILED", err);
                         continue;
@@ -563,6 +597,7 @@ int RunIpcMode(const std::string& pipeBaseName) {
                 EmitReady(newW, newH, engine.BackendName(), engine.ActiveGpuName());
             } else if (cmd == "pause") {
                 bool val = msg.value("value", false);
+                DIAG_INFO("Main", "CMD pause: value=%d (prev=%d)", val ? 1 : 0, paused ? 1 : 0);
                 paused   = val;
                 engine.SetPaused(paused);
                 shm.SetState(paused ? lcdfusion_wpe::kShmStatePaused
@@ -609,6 +644,8 @@ int RunIpcMode(const std::string& pipeBaseName) {
         }
     }
 
+    DIAG_INFO("Main", "RunIpcMode shutting down (stdinClosed=%d)", stdinClosed ? 1 : 0);
+    lcdfusion_wpe::DiagSetIpcSink({});
     shm.Close();
     engine.Shutdown();
     if (timerHigh && fnEndPer) fnEndPer(1);
