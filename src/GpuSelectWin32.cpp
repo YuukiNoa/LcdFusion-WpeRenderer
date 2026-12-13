@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 namespace lcdfusion_wpe
@@ -71,6 +72,19 @@ std::string WideToUtf8Local(const wchar_t* w) {
     return out;
 }
 
+std::mutex                 g_vkEnumMutex;
+bool                       g_vkEnumCached = false;
+std::vector<GpuDeviceInfo> g_vkEnumCache;
+
+int GpuTypePriority(const std::string& type) {
+    if (type == "discrete") return 0;
+    if (type == "integrated") return 1;
+    if (type == "virtual") return 2;
+    if (type == "other") return 3;
+    if (type == "cpu") return 4;
+    return 3;
+}
+
 } // namespace
 
 GpuPreference ParseGpuPreferenceString(const std::string& rawSpec) {
@@ -121,6 +135,13 @@ GpuPreference ParseGpuPreferenceString(const std::string& rawSpec) {
 }
 
 std::vector<GpuDeviceInfo> EnumerateVulkanGpus() {
+    {
+        std::lock_guard<std::mutex> lk(g_vkEnumMutex);
+        if (g_vkEnumCached) {
+            return g_vkEnumCache;
+        }
+    }
+
     std::vector<GpuDeviceInfo> result;
 
     HMODULE hVk = LoadLibraryW(L"vulkan-1.dll");
@@ -193,8 +214,10 @@ std::vector<GpuDeviceInfo> EnumerateVulkanGpus() {
                     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
                     props2.pNext = &idProps;
 
+                    bool hasIdProps = false;
                     if (pfnGetPhysicalDeviceProperties2) {
                         pfnGetPhysicalDeviceProperties2(dev, &props2);
+                        hasIdProps = true;
                     } else if (pfnGetPhysicalDeviceProperties) {
                         pfnGetPhysicalDeviceProperties(dev, &props2.properties);
                     }
@@ -206,10 +229,21 @@ std::vector<GpuDeviceInfo> EnumerateVulkanGpus() {
                     info.deviceId = p.deviceID;
                     info.ordinal  = ordinalMap[{ p.vendorID, p.deviceID }]++;
 
-                    std::memcpy(info.uuid.data(), idProps.deviceUUID, info.uuid.size());
-                    info.uuidHex = BytesToHexLower(info.uuid.data(), info.uuid.size());
+                    if (hasIdProps) {
+                        bool anyNonZero = false;
+                        for (uint8_t b : idProps.deviceUUID) {
+                            if (b != 0) {
+                                anyNonZero = true;
+                                break;
+                            }
+                        }
+                        if (anyNonZero) {
+                            std::memcpy(info.uuid.data(), idProps.deviceUUID, info.uuid.size());
+                            info.uuidHex = BytesToHexLower(info.uuid.data(), info.uuid.size());
+                        }
+                    }
 
-                    if (idProps.deviceLUIDValid == VK_TRUE) {
+                    if (hasIdProps && idProps.deviceLUIDValid == VK_TRUE) {
                         LUID luid {};
                         static_assert(sizeof(LUID) == VK_LUID_SIZE, "Unexpected LUID size");
                         std::memcpy(&luid, idProps.deviceLUID, sizeof(LUID));
@@ -275,6 +309,11 @@ std::vector<GpuDeviceInfo> EnumerateVulkanGpus() {
         pfnDestroyInstance(inst, nullptr);
     }
     FreeLibrary(hVk);
+    if (! result.empty()) {
+        std::lock_guard<std::mutex> lk(g_vkEnumMutex);
+        g_vkEnumCache  = result;
+        g_vkEnumCached = true;
+    }
     return result;
 }
 
@@ -346,7 +385,10 @@ bool ResolvePreferredVulkanGpu(const GpuPreference& pref, GpuDeviceInfo& outGpu)
         }
     }
 
-    // Fallback (or auto): pick the first compatible Vulkan GPU (matches upstream behavior)
+    // Fallback (or auto): prefer discrete > integrated > virtual > other > cpu
+    std::stable_sort(compat.begin(), compat.end(), [](const GpuDeviceInfo* a, const GpuDeviceInfo* b) {
+        return GpuTypePriority(a->type) < GpuTypePriority(b->type);
+    });
     outGpu = *compat.front();
     return true;
 }
@@ -493,6 +535,19 @@ bool ResolvePreferredDxgiAdapterLuid(const GpuPreference& pref, int32_t& outHigh
     }
 
     return false;
+}
+
+std::mutex                 g_vkEnumMutex;
+bool                       g_vkEnumCached = false;
+std::vector<GpuDeviceInfo> g_vkEnumCache;
+
+int GpuTypePriority(const std::string& type) {
+    if (type == "discrete") return 0;
+    if (type == "integrated") return 1;
+    if (type == "virtual") return 2;
+    if (type == "other") return 3;
+    if (type == "cpu") return 4;
+    return 3;
 }
 
 } // namespace lcdfusion_wpe

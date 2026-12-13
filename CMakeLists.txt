@@ -9,8 +9,6 @@ find_package(Threads REQUIRED)
 find_package(Vulkan REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(nlohmann_json REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LZ4 REQUIRED liblz4)
 
 set(WPE_UPSTREAM "${CMAKE_CURRENT_SOURCE_DIR}/third_party/wallpaper-scene-renderer")
 set(WPE_SRC "${WPE_UPSTREAM}/src")
@@ -123,10 +121,8 @@ target_compile_definitions(wescene-core PUBLIC
     _CRT_SECURE_NO_WARNINGS
 )
 
-target_compile_options(wescene-core PUBLIC
-    -include "${CMAKE_CURRENT_SOURCE_DIR}/src/win_compat.h"
-)
 target_compile_options(wescene-core PRIVATE
+    -include "${CMAKE_CURRENT_SOURCE_DIR}/src/win_compat.h"
     -Wno-missing-field-initializers
     -Wno-unused-parameter
     -Wno-unused-variable
@@ -217,8 +213,6 @@ target_link_libraries(wpe-renderer PRIVATE
 )
 
 if(MINGW)
-    find_library(WINPTHREAD_STATIC_LIB NAMES libwinpthread.a REQUIRED)
-    target_link_libraries(wpe-renderer PRIVATE ${WINPTHREAD_STATIC_LIB})
     target_link_options(wpe-renderer PRIVATE
         -static-libgcc
         -static-libstdc++

@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <objbase.h>
 #include <shlwapi.h>
+#include <wincodec.h>
 #include <WebView2.h>
 
 #include <nlohmann/json.hpp>
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -62,6 +64,18 @@ constexpr GUID kIidCapturePreview = {
 };
 constexpr GUID kIidProcessFailed = {
     0x79e0aea4, 0x990b, 0x42d9, { 0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1 }
+};
+constexpr GUID kIidWebMessageReceived = {
+    0x57213f19, 0x00e6, 0x49fa, { 0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2 }
+};
+constexpr GUID kClsidWicImagingFactory = {
+    0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a }
+};
+constexpr GUID kIidWicImagingFactory = {
+    0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 }
+};
+constexpr GUID kGuidWicPixelFormat32bppBGRA = {
+    0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f }
 };
 
 constexpr UINT WM_WPE_RESIZE     = WM_APP + 1;
@@ -119,9 +133,9 @@ std::string UrlEncodeRelPath(const std::string& rel) {
     return out;
 }
 
-// Fast standard Base64 decoder (ignores whitespace).
-std::vector<uint8_t> Base64Decode(const std::string& b64) {
-    static const int8_t kDec[256] = {
+// Fast standard Base64 decoder operating directly on ASCII/UTF-16 slice (reuses destination buffer).
+void Base64DecodeWide(const wchar_t* b64, std::size_t len, std::vector<uint8_t>& out) {
+    static const int8_t kDec[128] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
@@ -129,23 +143,17 @@ std::vector<uint8_t> Base64Decode(const std::string& b64) {
         -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
         15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
         -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1
     };
-    std::vector<uint8_t> out;
-    out.reserve((b64.size() * 3) / 4);
+    out.clear();
+    out.reserve((len * 3) / 4);
     int val  = 0;
     int valb = -8;
-    for (unsigned char c : b64) {
-        if (c == '=') break;
-        int8_t d = kDec[c];
+    for (std::size_t i = 0; i < len; ++i) {
+        wchar_t wc = b64[i];
+        if (wc == L'=') break;
+        if (wc >= 128) continue;
+        int8_t d = kDec[static_cast<unsigned char>(wc)];
         if (d == -1) continue;
         val = (val << 6) + d;
         valb += 6;
@@ -154,105 +162,261 @@ std::vector<uint8_t> Base64Decode(const std::string& b64) {
             valb -= 8;
         }
     }
-    return out;
 }
 
-void RgbaToBgraWithFit(const uint8_t* srcRgba, uint32_t srcW, uint32_t srcH,
-                       uint8_t* dstBgra, uint32_t dstW, uint32_t dstH, int fitMode) {
-    if (fitMode == 1 && (srcW * dstH != srcH * dstW)) {
-        // Fit (letterbox / pillarbox with black bars)
-        std::memset(dstBgra, 0, static_cast<std::size_t>(dstW) * dstH * 4u);
-        for (std::size_t i = 3; i < static_cast<std::size_t>(dstW) * dstH * 4u; i += 4) dstBgra[i] = 255;
+// Fast zero-allocation scanner for CDP Page.screencastFrame JSON ("data" and "sessionId").
+bool ExtractScreencastFieldsWide(const wchar_t* json,
+                                 const wchar_t*& outDataPtr, std::size_t& outDataLen,
+                                 bool& outHasSession, int& outSessionId) {
+    outDataPtr    = nullptr;
+    outDataLen    = 0;
+    outHasSession = false;
+    outSessionId  = 0;
+    if (! json) return false;
 
-        const double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
-        const double dstAspect = static_cast<double>(dstW) / static_cast<double>(dstH);
-        uint32_t     subW = dstW, subH = dstH, offX = 0, offY = 0;
-        if (srcAspect > dstAspect) {
-            subH = std::max<uint32_t>(1, std::min(dstH, static_cast<uint32_t>(std::lround(dstW / srcAspect))));
-            offY = (dstH - subH) / 2u;
-        } else {
-            subW = std::max<uint32_t>(1, std::min(dstW, static_cast<uint32_t>(std::lround(dstH * srcAspect))));
-            offX = (dstW - subW) / 2u;
-        }
-        const double scaleX = static_cast<double>(srcW) / static_cast<double>(subW);
-        const double scaleY = static_cast<double>(srcH) / static_cast<double>(subH);
-        for (uint32_t y = 0; y < subH; ++y) {
-            double   sy = (static_cast<double>(y) + 0.5) * scaleY - 0.5;
-            int      y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, static_cast<int>(srcH) - 1);
-            int      y1 = std::min(y0 + 1, static_cast<int>(srcH) - 1);
-            float    fy = static_cast<float>(std::clamp(sy - y0, 0.0, 1.0));
-            uint8_t* row = dstBgra + (static_cast<std::size_t>(offY + y) * dstW + offX) * 4u;
-            const uint8_t* sRow0 = srcRgba + static_cast<std::size_t>(y0) * srcW * 4u;
-            const uint8_t* sRow1 = srcRgba + static_cast<std::size_t>(y1) * srcW * 4u;
-            for (uint32_t x = 0; x < subW; ++x) {
-                double sx = (static_cast<double>(x) + 0.5) * scaleX - 0.5;
-                int    x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, static_cast<int>(srcW) - 1);
-                int    x1 = std::min(x0 + 1, static_cast<int>(srcW) - 1);
-                float  fx = static_cast<float>(std::clamp(sx - x0, 0.0, 1.0));
-                const uint8_t* p00 = sRow0 + x0 * 4;
-                const uint8_t* p10 = sRow0 + x1 * 4;
-                const uint8_t* p01 = sRow1 + x0 * 4;
-                const uint8_t* p11 = sRow1 + x1 * 4;
-                auto lerp = [&](int ch) -> uint8_t {
-                    float top = p00[ch] + (p10[ch] - p00[ch]) * fx;
-                    float bot = p01[ch] + (p11[ch] - p01[ch]) * fx;
-                    return static_cast<uint8_t>(std::clamp(std::lround(top + (bot - top) * fy), 0L, 255L));
-                };
-                row[x * 4 + 0] = lerp(2);
-                row[x * 4 + 1] = lerp(1);
-                row[x * 4 + 2] = lerp(0);
-                row[x * 4 + 3] = 255;
+    const wchar_t* dataKey = wcsstr(json, L"\"data\"");
+    if (dataKey) {
+        const wchar_t* p = dataKey + 6;
+        while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') ++p;
+        if (*p == L':') {
+            ++p;
+            while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') ++p;
+            if (*p == L'"') {
+                ++p;
+                const wchar_t* start = p;
+                while (*p && *p != L'"') {
+                    if (*p == L'\\' && p[1]) p += 2;
+                    else ++p;
+                }
+                if (*p == L'"') {
+                    outDataPtr = start;
+                    outDataLen = static_cast<std::size_t>(p - start);
+                }
             }
         }
-        return;
     }
 
-    if (srcW == dstW && srcH == dstH) {
-        const std::size_t pixels = static_cast<std::size_t>(dstW) * dstH;
-        for (std::size_t i = 0; i < pixels; ++i) {
-            dstBgra[i * 4 + 0] = srcRgba[i * 4 + 2];
-            dstBgra[i * 4 + 1] = srcRgba[i * 4 + 1];
-            dstBgra[i * 4 + 2] = srcRgba[i * 4 + 0];
-            dstBgra[i * 4 + 3] = 255;
-        }
-        return;
-    }
-
-    // Bilinear resize (source already rendered at viewport aspect ratio)
-    const double scaleX = static_cast<double>(srcW) / static_cast<double>(dstW);
-    const double scaleY = static_cast<double>(srcH) / static_cast<double>(dstH);
-    for (uint32_t y = 0; y < dstH; ++y) {
-        double   sy = (static_cast<double>(y) + 0.5) * scaleY - 0.5;
-        int      y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, static_cast<int>(srcH) - 1);
-        int      y1 = std::min(y0 + 1, static_cast<int>(srcH) - 1);
-        float    fy = static_cast<float>(std::clamp(sy - y0, 0.0, 1.0));
-        uint8_t* row = dstBgra + static_cast<std::size_t>(y) * dstW * 4u;
-        const uint8_t* sRow0 = srcRgba + static_cast<std::size_t>(y0) * srcW * 4u;
-        const uint8_t* sRow1 = srcRgba + static_cast<std::size_t>(y1) * srcW * 4u;
-
-        for (uint32_t x = 0; x < dstW; ++x) {
-            double sx = (static_cast<double>(x) + 0.5) * scaleX - 0.5;
-            int    x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, static_cast<int>(srcW) - 1);
-            int    x1 = std::min(x0 + 1, static_cast<int>(srcW) - 1);
-            float  fx = static_cast<float>(std::clamp(sx - x0, 0.0, 1.0));
-
-            const uint8_t* p00 = sRow0 + x0 * 4;
-            const uint8_t* p10 = sRow0 + x1 * 4;
-            const uint8_t* p01 = sRow1 + x0 * 4;
-            const uint8_t* p11 = sRow1 + x1 * 4;
-
-            auto lerp = [&](int ch) -> uint8_t {
-                float top = p00[ch] + (p10[ch] - p00[ch]) * fx;
-                float bot = p01[ch] + (p11[ch] - p01[ch]) * fx;
-                return static_cast<uint8_t>(std::clamp(std::lround(top + (bot - top) * fy), 0L, 255L));
-            };
-            row[x * 4 + 0] = lerp(2); // B
-            row[x * 4 + 1] = lerp(1); // G
-            row[x * 4 + 2] = lerp(0); // R
-            row[x * 4 + 3] = 255;     // A
+    const wchar_t* sessKey = wcsstr(json, L"\"sessionId\"");
+    if (sessKey) {
+        const wchar_t* p = sessKey + 11;
+        while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') ++p;
+        if (*p == L':') {
+            ++p;
+            while (*p == L' ' || *p == L'\t' || *p == L'\r' || *p == L'\n') ++p;
+            bool neg = false;
+            if (*p == L'-') {
+                neg = true;
+                ++p;
+            }
+            if (*p >= L'0' && *p <= L'9') {
+                int val = 0;
+                while (*p >= L'0' && *p <= L'9') {
+                    val = val * 10 + static_cast<int>(*p - L'0');
+                    ++p;
+                }
+                outSessionId  = neg ? -val : val;
+                outHasSession = true;
+            }
         }
     }
+    return outDataPtr != nullptr || outHasSession;
 }
+
+// Decode JPEG/PNG bytes directly to 32bpp BGRA using Windows Imaging Component (WIC),
+// falling back to stb_image if WIC is unavailable.
+bool DecodeImageToBgra(IWICImagingFactory* wicFactory, const uint8_t* encoded, std::size_t size,
+                       std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH) {
+    outW = 0;
+    outH = 0;
+    if (! encoded || size == 0) return false;
+
+    if (wicFactory) {
+        IWICStream* stream = nullptr;
+        if (SUCCEEDED(wicFactory->CreateStream(&stream)) && stream) {
+            HRESULT hr = stream->InitializeFromMemory(
+                const_cast<BYTE*>(reinterpret_cast<const BYTE*>(encoded)),
+                static_cast<DWORD>(size));
+            if (SUCCEEDED(hr)) {
+                IWICBitmapDecoder* decoder = nullptr;
+                hr = wicFactory->CreateDecoderFromStream(
+                    stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+                if (SUCCEEDED(hr) && decoder) {
+                    IWICBitmapFrameDecode* frame = nullptr;
+                    hr                           = decoder->GetFrame(0, &frame);
+                    if (SUCCEEDED(hr) && frame) {
+                        UINT w = 0, h = 0;
+                        if (SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 8192 && h <= 8192) {
+                            IWICFormatConverter* conv = nullptr;
+                            if (SUCCEEDED(wicFactory->CreateFormatConverter(&conv)) && conv) {
+                                hr = conv->Initialize(frame,
+                                                      kGuidWicPixelFormat32bppBGRA,
+                                                      WICBitmapDitherTypeNone,
+                                                      nullptr,
+                                                      0.0,
+                                                      WICBitmapPaletteTypeCustom);
+                                if (SUCCEEDED(hr)) {
+                                    const UINT stride = w * 4u;
+                                    outBgra.resize(static_cast<std::size_t>(stride) * h);
+                                    hr = conv->CopyPixels(
+                                        nullptr, stride, static_cast<UINT>(outBgra.size()), outBgra.data());
+                                    if (SUCCEEDED(hr)) {
+                                        outW = w;
+                                        outH = h;
+                                        conv->Release();
+                                        frame->Release();
+                                        decoder->Release();
+                                        stream->Release();
+                                        return true;
+                                    }
+                                }
+                                conv->Release();
+                            }
+                        }
+                        frame->Release();
+                    }
+                    decoder->Release();
+                }
+            }
+            stream->Release();
+        }
+    }
+
+    // Fallback to stb_image (RGBA -> BGRA)
+    int      w = 0, h = 0, ch = 0;
+    stbi_uc* rgba = stbi_load_from_memory(encoded, static_cast<int>(size), &w, &h, &ch, 4);
+    if (! rgba || w <= 0 || h <= 0) {
+        if (rgba) stbi_image_free(rgba);
+        return false;
+    }
+    outW = static_cast<uint32_t>(w);
+    outH = static_cast<uint32_t>(h);
+    const std::size_t pixels = static_cast<std::size_t>(outW) * outH;
+    outBgra.resize(pixels * 4u);
+    const auto* src32 = reinterpret_cast<const uint32_t*>(rgba);
+    auto*       dst32 = reinterpret_cast<uint32_t*>(outBgra.data());
+    for (std::size_t i = 0; i < pixels; ++i) {
+        const uint32_t p = src32[i];
+        dst32[i] = (p & 0x0000FF00u) | ((p & 0x00FF0000u) >> 16) |
+                   ((p & 0x000000FFu) << 16) | 0xFF000000u;
+    }
+    stbi_image_free(rgba);
+    return true;
+}
+
+// Fixed-point bilinear BGRA scaler with cached X-axis lookup tables and 1:1 fast path.
+struct BgraFitScaler {
+    uint32_t              lutSrcW { 0 };
+    uint32_t              lutSrcH { 0 };
+    uint32_t              lutDstW { 0 };
+    uint32_t              lutDstH { 0 };
+    int                   lutFitMode { -1 };
+    uint32_t              subW { 0 };
+    uint32_t              subH { 0 };
+    uint32_t              offX { 0 };
+    uint32_t              offY { 0 };
+    double                stepY { 1.0 };
+    std::vector<uint32_t> lutX0;
+    std::vector<uint32_t> lutX1;
+    std::vector<uint32_t> lutWx;
+
+    void Scale(const uint8_t* srcBgra, uint32_t srcW, uint32_t srcH,
+               uint8_t* dstBgra, uint32_t dstW, uint32_t dstH, int fitMode) {
+        if (srcW == 0 || srcH == 0 || dstW == 0 || dstH == 0) return;
+
+        // 1:1 fast path (no scaling or letterboxing needed)
+        if (srcW == dstW && srcH == dstH) {
+            const std::size_t pixels = static_cast<std::size_t>(dstW) * dstH;
+            const auto*       src32  = reinterpret_cast<const uint32_t*>(srcBgra);
+            auto*             dst32  = reinterpret_cast<uint32_t*>(dstBgra);
+            for (std::size_t i = 0; i < pixels; ++i) {
+                dst32[i] = src32[i] | 0xFF000000u;
+            }
+            return;
+        }
+
+        if (lutSrcW != srcW || lutSrcH != srcH || lutDstW != dstW ||
+            lutDstH != dstH || lutFitMode != fitMode) {
+            subW = dstW;
+            subH = dstH;
+            offX = 0;
+            offY = 0;
+            if (fitMode == 1 && (static_cast<uint64_t>(srcW) * dstH != static_cast<uint64_t>(srcH) * dstW)) {
+                const double srcAspect = static_cast<double>(srcW) / static_cast<double>(srcH);
+                const double dstAspect = static_cast<double>(dstW) / static_cast<double>(dstH);
+                if (srcAspect > dstAspect) {
+                    subH = std::max<uint32_t>(1, std::min(dstH, static_cast<uint32_t>(std::lround(dstW / srcAspect))));
+                    offY = (dstH - subH) / 2u;
+                } else {
+                    subW = std::max<uint32_t>(1, std::min(dstW, static_cast<uint32_t>(std::lround(dstH * srcAspect))));
+                    offX = (dstW - subW) / 2u;
+                }
+            }
+            const double stepX = static_cast<double>(srcW) / static_cast<double>(subW);
+            stepY              = static_cast<double>(srcH) / static_cast<double>(subH);
+
+            lutX0.resize(subW);
+            lutX1.resize(subW);
+            lutWx.resize(subW);
+            for (uint32_t x = 0; x < subW; ++x) {
+                double   sx = (static_cast<double>(x) + 0.5) * stepX - 0.5;
+                sx          = std::clamp(sx, 0.0, static_cast<double>(srcW - 1));
+                uint32_t x0 = static_cast<uint32_t>(sx);
+                uint32_t x1 = std::min(x0 + 1, srcW - 1);
+                lutX0[x]    = x0 * 4u;
+                lutX1[x]    = x1 * 4u;
+                lutWx[x]    = static_cast<uint32_t>((sx - static_cast<double>(x0)) * 256.0);
+            }
+            lutSrcW    = srcW;
+            lutSrcH    = srcH;
+            lutDstW    = dstW;
+            lutDstH    = dstH;
+            lutFitMode = fitMode;
+        }
+
+        if (offX > 0 || offY > 0) {
+            const std::size_t totalPixels = static_cast<std::size_t>(dstW) * dstH;
+            auto*             dst32       = reinterpret_cast<uint32_t*>(dstBgra);
+            std::fill(dst32, dst32 + totalPixels, 0xFF000000u);
+        }
+
+        const uint32_t* x0Arr     = lutX0.data();
+        const uint32_t* x1Arr     = lutX1.data();
+        const uint32_t* wxArr     = lutWx.data();
+        const std::size_t srcStride = static_cast<std::size_t>(srcW) * 4u;
+
+        for (uint32_t y = 0; y < subH; ++y) {
+            double   sy  = (static_cast<double>(y) + 0.5) * stepY - 0.5;
+            sy           = std::clamp(sy, 0.0, static_cast<double>(srcH - 1));
+            uint32_t y0  = static_cast<uint32_t>(sy);
+            uint32_t y1  = std::min(y0 + 1, srcH - 1);
+            uint32_t wy  = static_cast<uint32_t>((sy - static_cast<double>(y0)) * 256.0);
+            uint32_t iwy = 256u - wy;
+
+            const uint8_t* r0  = srcBgra + static_cast<std::size_t>(y0) * srcStride;
+            const uint8_t* r1  = srcBgra + static_cast<std::size_t>(y1) * srcStride;
+            uint8_t*       dst = dstBgra + (static_cast<std::size_t>(offY + y) * dstW + offX) * 4u;
+
+            for (uint32_t x = 0; x < subW; ++x) {
+                uint32_t ox0 = x0Arr[x];
+                uint32_t ox1 = x1Arr[x];
+                uint32_t wx  = wxArr[x];
+                uint32_t iwx = 256u - wx;
+                uint32_t w00 = iwx * iwy;
+                uint32_t w10 = wx * iwy;
+                uint32_t w01 = iwx * wy;
+                uint32_t w11 = wx * wy;
+
+                dst[x * 4 + 0] = static_cast<uint8_t>((r0[ox0 + 0] * w00 + r0[ox1 + 0] * w10 +
+                                                       r1[ox0 + 0] * w01 + r1[ox1 + 0] * w11) >> 16);
+                dst[x * 4 + 1] = static_cast<uint8_t>((r0[ox0 + 1] * w00 + r0[ox1 + 1] * w10 +
+                                                       r1[ox0 + 1] * w01 + r1[ox1 + 1] * w11) >> 16);
+                dst[x * 4 + 2] = static_cast<uint8_t>((r0[ox0 + 2] * w00 + r0[ox1 + 2] * w10 +
+                                                       r1[ox0 + 2] * w01 + r1[ox1 + 2] * w11) >> 16);
+                dst[x * 4 + 3] = 0xFF;
+            }
+        }
+    }
+};
 
 // Wallpaper Engine Web API shim injected before page scripts execute.
 constexpr const wchar_t* kWebWallpaperBridgeScript = LR"JS(
@@ -314,6 +478,9 @@ constexpr const wchar_t* kWebWallpaperBridgeScript = LR"JS(
 
     window.wallpaperRegisterAudioListener = function(cb) {
         _audioListener = (typeof cb === 'function') ? cb : null;
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+            try { window.chrome.webview.postMessage(_audioListener ? '__wpe_audio:1' : '__wpe_audio:0'); } catch (e) {}
+        }
     };
 
     window.__wpeApplyProps = function(raw) {
@@ -578,10 +745,10 @@ std::wstring LocateEmbeddedWebView2Dll() {
     return {};
 }
 
-bool SampleRgbaBlackCheck(const uint8_t* rgba, uint32_t w, uint32_t h, int& outMaxRgb, int& outAvgLuma) {
+bool SampleBgraBlackCheck(const uint8_t* bgra, uint32_t w, uint32_t h, int& outMaxRgb, int& outAvgLuma) {
     outMaxRgb  = 0;
     outAvgLuma = 0;
-    if (! rgba || w == 0 || h == 0) return true;
+    if (! bgra || w == 0 || h == 0) return true;
     constexpr uint32_t kGrid   = 8;
     int64_t            lumaSum = 0;
     int                samples = 0;
@@ -589,10 +756,10 @@ bool SampleRgbaBlackCheck(const uint8_t* rgba, uint32_t w, uint32_t h, int& outM
         uint32_t y = std::min(h - 1, (gy * h) / kGrid + h / (kGrid * 2));
         for (uint32_t gx = 0; gx < kGrid; ++gx) {
             uint32_t       x = std::min(w - 1, (gx * w) / kGrid + w / (kGrid * 2));
-            const uint8_t* p = rgba + (static_cast<std::size_t>(y) * w + x) * 4u;
-            int            r = p[0];
+            const uint8_t* p = bgra + (static_cast<std::size_t>(y) * w + x) * 4u;
+            int            b = p[0];
             int            g = p[1];
-            int            b = p[2];
+            int            r = p[2];
             int            m = std::max(r, std::max(g, b));
             if (m > outMaxRgb) outMaxRgb = m;
             lumaSum += (r * 77 + g * 150 + b * 29) >> 8;
@@ -726,6 +893,20 @@ void StartAsyncCleanupStaleTempUserDataDirs(std::wstring tempRoot, DWORD current
     }
 }
 
+void StartAsyncRemoveDirectoryTree(std::wstring dirPath) {
+    if (dirPath.empty()) return;
+    try {
+        std::thread([path = std::move(dirPath)]() {
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                Sleep(150);
+                RemoveDirectoryTreeWin32(path);
+                if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) break;
+            }
+        }).detach();
+    } catch (...) {
+    }
+}
+
 using PfnCreateEnvLoader = HRESULT(STDMETHODCALLTYPE*)(
     PCWSTR browserExecutableFolder, PCWSTR userDataFolder,
     ICoreWebView2EnvironmentOptions* environmentOptions,
@@ -737,7 +918,7 @@ using PfnCreateEnvInternal = HRESULT(STDMETHODCALLTYPE*)(
 
 } // namespace
 
-struct WebWallpaperWin32::Impl {
+struct WebWallpaperWin32::Impl : public std::enable_shared_from_this<Impl> {
     FrameConsumer frameConsumer;
 
     std::thread             workerThread;
@@ -748,6 +929,23 @@ struct WebWallpaperWin32::Impl {
     std::string             initError;
     std::string             initCode;
 
+    std::mutex              exitMutex;
+    std::condition_variable exitCv;
+
+    // Dedicated image decode + resize thread (offloads Base64 + WIC JPEG decode + LUT scaling from STA thread)
+    struct PendingDecode {
+        bool                 valid { false };
+        bool                 isBase64Wide { false };
+        std::wstring         b64Wide;
+        std::vector<uint8_t> jpegBytes;
+        const char*          sourceTag { "Screencast" };
+    };
+    std::thread             decodeThread;
+    std::mutex              decodeMutex;
+    std::condition_variable decodeCv;
+    bool                    decodeStop { false };
+    PendingDecode           pendingDecode {};
+
     std::atomic<bool>     open { false };
     std::atomic<bool>     closing { false };
     std::atomic<bool>     paused { false };
@@ -755,74 +953,115 @@ struct WebWallpaperWin32::Impl {
     std::atomic<int>      fitMode { 0 };
     std::atomic<uint32_t> width { 480 };
     std::atomic<uint32_t> height { 480 };
+    std::atomic<uint32_t> logicalWidth { 480 };
+    std::atomic<uint32_t> logicalHeight { 480 };
     std::atomic<uint32_t> targetFps { 30 };
     std::atomic<DWORD>    workerThreadId { 0 };
     bool                  useAdapterLuid { false };
     int32_t               adapterLuidHigh { 0 };
     uint32_t              adapterLuidLow { 0 };
 
-    void ComputeViewportSize(uint32_t& vpW, uint32_t& vpH) const {
-        uint32_t outW = width.load();
-        uint32_t outH = height.load();
-        int      fm   = fitMode.load();
+    void ComputeViewportAndZoom(uint32_t& vpW, uint32_t& vpH,
+                                uint32_t& logVpW, uint32_t& logVpH,
+                                double& zoomFactor) const {
+        const uint32_t outW = std::max<uint32_t>(64, width.load());
+        const uint32_t outH = std::max<uint32_t>(64, height.load());
+        const uint32_t logW = std::max<uint32_t>(64, logicalWidth.load());
+        const uint32_t logH = std::max<uint32_t>(64, logicalHeight.load());
+        const int      fm   = fitMode.load();
+
+        double scale = 1.0;
+        if (outW != logW || outH != logH) {
+            const double sx = static_cast<double>(outW) / static_cast<double>(logW);
+            const double sy = static_cast<double>(outH) / static_cast<double>(logH);
+            scale           = std::clamp(std::min(sx, sy), 0.25, 4.0);
+            if (std::abs(scale - 1.0) < 1e-4) scale = 1.0;
+        }
+        zoomFactor = scale;
+
         if (fm == 0) {
-            vpW = outW;
-            vpH = outH;
+            logVpW = logW;
+            logVpH = logH;
+            vpW    = outW;
+            vpH    = outH;
         } else {
-            // 16:9 logical viewport for Fit (letterbox) & Stretch (full-canvas deform),
-            // respecting low render-scale targets instead of forcing 640x360.
-            uint32_t baseW = std::clamp<uint32_t>(
-                std::max<uint32_t>(outW, static_cast<uint32_t>(std::lround(outH * 16.0 / 9.0))),
+            // Compute the 16:9 logical viewport from the logical canvas size so Fit/Stretch
+            // preserve identical CSS framing across render scales, then scale physical backing size by `scale`.
+            uint32_t logBaseW = std::clamp<uint32_t>(
+                std::max<uint32_t>(logW, static_cast<uint32_t>(std::lround(logH * 16.0 / 9.0))),
                 240,
                 1280);
-            vpW = baseW;
-            vpH = std::max<uint32_t>(136, static_cast<uint32_t>(std::lround(baseW * 9.0 / 16.0)));
+            uint32_t logBaseH = std::max<uint32_t>(
+                136, static_cast<uint32_t>(std::lround(logBaseW * 9.0 / 16.0)));
+            logVpW = logBaseW;
+            logVpH = logBaseH;
+            vpW    = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(logBaseW * scale)), 64, 2048);
+            vpH    = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(logBaseH * scale)), 64, 2048);
         }
     }
 
-    // Shared latest decoded BGRA32 frame (written by STA thread, read by RenderFrame thread)
+    void ComputeViewportSize(uint32_t& vpW, uint32_t& vpH) const {
+        uint32_t ignoredLogW = 0, ignoredLogH = 0;
+        double   ignoredZoom = 1.0;
+        ComputeViewportAndZoom(vpW, vpH, ignoredLogW, ignoredLogH, ignoredZoom);
+    }
+
+    // Shared latest decoded BGRA32 frame (written by decodeThread, swapped out by RenderFrame thread)
     std::mutex           frameMutex;
     std::vector<uint8_t> latestBgra;
+    std::vector<uint8_t> renderBgra; // Owned by RenderFrame thread for lock-free swap delivery
     uint32_t             latestW { 0 };
     uint32_t             latestH { 0 };
     uint64_t             latestGen { 0 };
     uint64_t             deliveredGen { 0 };
 
     // Pending async payloads posted to STA thread
-    std::mutex           cmdMutex;
-    std::string          pendingPropsJson;
-    std::string          pendingSensorsJson;
-    std::string          lastSensorsJson;
-    std::vector<float>   pendingAudio128;
-    std::atomic<bool>    audioPending { false };
+    std::mutex               cmdMutex;
+    uint32_t                 pendingWidth { 480 };
+    uint32_t                 pendingHeight { 480 };
+    uint32_t                 pendingLogicalWidth { 480 };
+    uint32_t                 pendingLogicalHeight { 480 };
+    std::vector<std::string> pendingPropsQueue;
+    std::string              pendingSensorsJson;
+    std::string              lastSensorsJson;
+    std::vector<float>       pendingAudio128;
+    std::atomic<bool>        audioPending { false };
+    std::atomic<bool>        hasAudioListener { false };
     std::chrono::steady_clock::time_point lastAudioPush {};
 
     // STA-thread-only state (hwnd is atomic because main thread reads it for PostMessageW/Close)
-    std::atomic<HWND>                         hwnd { nullptr };
-    HMODULE                                   webViewModule { nullptr };
-    ICoreWebView2Environment*                 env { nullptr };
-    ICoreWebView2Controller*                  controller { nullptr };
-    ICoreWebView2*                            webView { nullptr };
+    std::atomic<HWND>                           hwnd { nullptr };
+    HMODULE                                     webViewModule { nullptr };
+    ICoreWebView2Environment*                   env { nullptr };
+    ICoreWebView2Controller*                    controller { nullptr };
+    ICoreWebView2*                              webView { nullptr };
     ICoreWebView2DevToolsProtocolEventReceiver* screencastReceiver { nullptr };
-    EventRegistrationToken                    screencastToken {};
-    bool                                      screencastActive { false };
-    bool                                      captureInFlight { false };
-    std::wstring                              userDataDir;
-    std::string                               initialPropsJson;
-    std::wstring                              wallpaperDirWide;
-    std::wstring                              entryUrlWide;
-    std::chrono::steady_clock::time_point     lastScreencastFrameTime {};
-    std::chrono::steady_clock::time_point     lastAckSentTime {};
-    bool                                      pendingAck { false };
-    int                                       pendingAckSessionId { 0 };
-    EventRegistrationToken                    processFailedToken {};
-    bool                                      hasProcessFailedToken { false };
-    std::chrono::steady_clock::time_point     openedAt {};
-    uint64_t                                  screencastFrames { 0 };
-    uint64_t                                  fallbackCaptures { 0 };
-    uint64_t                                  aspectDrops { 0 };
-    bool                                      loggedFirstNonBlack { false };
-    bool                                      loggedBlackStreak { false };
+    EventRegistrationToken                      screencastToken {};
+    bool                                        screencastActive { false };
+    bool                                        captureInFlight { false };
+    std::wstring                                userDataDir;
+    std::string                                 initialPropsJson;
+    std::wstring                                wallpaperDirWide;
+    std::wstring                                entryUrlWide;
+    std::chrono::steady_clock::time_point       lastScreencastFrameTime {};
+    std::chrono::steady_clock::time_point       lastAckSentTime {};
+    bool                                        pendingAck { false };
+    int                                         pendingAckSessionId { 0 };
+    EventRegistrationToken                      processFailedToken {};
+    bool                                        hasProcessFailedToken { false };
+    EventRegistrationToken                      navToken {};
+    bool                                        hasNavToken { false };
+    EventRegistrationToken                      webMessageToken {};
+    bool                                        hasWebMessageToken { false };
+    int                                         processFailedReloads { 0 };
+    std::chrono::steady_clock::time_point       openedAt {};
+    std::atomic<uint64_t>                       screencastFrames { 0 };
+    std::atomic<uint64_t>                       fallbackCaptures { 0 };
+    uint64_t                                    aspectDrops { 0 };
+    uint32_t                                    appliedLogVpW { 0 };
+    uint32_t                                    appliedLogVpH { 0 };
+    bool                                        loggedFirstNonBlack { false };
+    bool                                        loggedBlackStreak { false };
 
     static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_CREATE) {
@@ -835,7 +1074,7 @@ struct WebWallpaperWin32::Impl {
 
         switch (msg) {
         case WM_WPE_RESIZE:
-            self->OnStaResize(static_cast<uint32_t>(wp), static_cast<uint32_t>(lp));
+            self->OnStaResize();
             return 0;
         case WM_WPE_PROPS:
             self->OnStaApplyProps();
@@ -883,8 +1122,112 @@ struct WebWallpaperWin32::Impl {
         initCv.notify_all();
     }
 
-    void StoreDecodedRgba(const uint8_t* rgba, uint32_t srcW, uint32_t srcH, const char* sourceTag = "unknown") {
-        if (! rgba || srcW == 0 || srcH == 0) return;
+    void EnqueueDecodeBase64Wide(const wchar_t* dataPtr, std::size_t dataLen, const char* sourceTag) {
+        if (! dataPtr || dataLen == 0 || closing.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(decodeMutex);
+            pendingDecode.valid        = true;
+            pendingDecode.isBase64Wide = true;
+            pendingDecode.b64Wide.assign(dataPtr, dataLen);
+            pendingDecode.jpegBytes.clear();
+            pendingDecode.sourceTag = sourceTag;
+        }
+        decodeCv.notify_one();
+    }
+
+    void EnqueueDecodeJpegBytes(std::vector<uint8_t>&& bytes, const char* sourceTag) {
+        if (bytes.empty() || closing.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(decodeMutex);
+            pendingDecode.valid        = true;
+            pendingDecode.isBase64Wide = false;
+            pendingDecode.b64Wide.clear();
+            pendingDecode.jpegBytes = std::move(bytes);
+            pendingDecode.sourceTag = sourceTag;
+        }
+        decodeCv.notify_one();
+    }
+
+    void StartDecodeThread() {
+        StopDecodeThread();
+        {
+            std::lock_guard<std::mutex> lk(decodeMutex);
+            decodeStop          = false;
+            pendingDecode.valid = false;
+        }
+        auto selfRef = shared_from_this();
+        decodeThread = std::thread([selfRef]() { selfRef->DecodeThreadMain(); });
+    }
+
+    void StopDecodeThread() {
+        {
+            std::lock_guard<std::mutex> lk(decodeMutex);
+            decodeStop          = true;
+            pendingDecode.valid = false;
+        }
+        decodeCv.notify_all();
+        if (decodeThread.joinable()) {
+            decodeThread.join();
+        }
+    }
+
+    void DecodeThreadMain() {
+        HRESULT             comHr      = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool                comOk      = SUCCEEDED(comHr);
+        IWICImagingFactory* wicFactory = nullptr;
+        (void)CoCreateInstance(kClsidWicImagingFactory,
+                               nullptr,
+                               CLSCTX_INPROC_SERVER,
+                               kIidWicImagingFactory,
+                               reinterpret_cast<void**>(&wicFactory));
+
+        std::vector<uint8_t> b64OutBuf;
+        std::vector<uint8_t> decodedBgra;
+        std::vector<uint8_t> stagingBgra;
+        BgraFitScaler        scaler;
+
+        while (true) {
+            PendingDecode job {};
+            {
+                std::unique_lock<std::mutex> lk(decodeMutex);
+                decodeCv.wait(lk, [this]() { return decodeStop || pendingDecode.valid; });
+                if (decodeStop) break;
+                job                 = std::move(pendingDecode);
+                pendingDecode.valid = false;
+            }
+            if (closing.load()) break;
+
+            const uint8_t* jpegPtr  = nullptr;
+            std::size_t    jpegSize = 0;
+            if (job.isBase64Wide) {
+                Base64DecodeWide(job.b64Wide.data(), job.b64Wide.size(), b64OutBuf);
+                jpegPtr  = b64OutBuf.data();
+                jpegSize = b64OutBuf.size();
+            } else {
+                jpegPtr  = job.jpegBytes.data();
+                jpegSize = job.jpegBytes.size();
+            }
+            if (! jpegPtr || jpegSize == 0) continue;
+
+            uint32_t srcW = 0, srcH = 0;
+            if (! DecodeImageToBgra(wicFactory, jpegPtr, jpegSize, decodedBgra, srcW, srcH)) {
+                continue;
+            }
+
+            if (std::strcmp(job.sourceTag, "Screencast") == 0) {
+                ++screencastFrames;
+            }
+            StoreDecodedBgra(decodedBgra.data(), srcW, srcH, job.sourceTag, scaler, stagingBgra);
+        }
+
+        if (wicFactory) wicFactory->Release();
+        if (comOk) CoUninitialize();
+    }
+
+    void StoreDecodedBgra(const uint8_t* bgraSrc, uint32_t srcW, uint32_t srcH,
+                          const char* sourceTag, BgraFitScaler& scaler,
+                          std::vector<uint8_t>& stagingBgra) {
+        if (! bgraSrc || srcW == 0 || srcH == 0) return;
         const uint32_t dstW = width.load();
         const uint32_t dstH = height.load();
         if (dstW == 0 || dstH == 0) return;
@@ -908,7 +1251,7 @@ struct WebWallpaperWin32::Impl {
         if (! loggedFirstNonBlack || latestGen == 0) {
             int  maxRgb   = 0;
             int  avgLuma  = 0;
-            bool allBlack = SampleRgbaBlackCheck(rgba, srcW, srcH, maxRgb, avgLuma);
+            bool allBlack = SampleBgraBlackCheck(bgraSrc, srcW, srcH, maxRgb, avgLuma);
             auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - openedAt)
                                  .count();
@@ -925,16 +1268,16 @@ struct WebWallpaperWin32::Impl {
                 loggedBlackStreak = true;
                 DIAG_WARN("WebView2", "Still ALL-BLACK frames after 10s (%s): src=%ux%u maxRgb=%d avgLuma=%d scFrames=%llu fbCaptures=%llu",
                           sourceTag, srcW, srcH, maxRgb, avgLuma,
-                          static_cast<unsigned long long>(screencastFrames),
-                          static_cast<unsigned long long>(fallbackCaptures));
+                          static_cast<unsigned long long>(screencastFrames.load()),
+                          static_cast<unsigned long long>(fallbackCaptures.load()));
             }
         }
 
-        std::vector<uint8_t> bgra(static_cast<std::size_t>(dstW) * dstH * 4u);
-        RgbaToBgraWithFit(rgba, srcW, srcH, bgra.data(), dstW, dstH, fitMode.load());
+        stagingBgra.resize(static_cast<std::size_t>(dstW) * dstH * 4u);
+        scaler.Scale(bgraSrc, srcW, srcH, stagingBgra.data(), dstW, dstH, fitMode.load());
 
         std::lock_guard<std::mutex> lk(frameMutex);
-        latestBgra.swap(bgra);
+        latestBgra.swap(stagingBgra);
         latestW = dstW;
         latestH = dstH;
         ++latestGen;
@@ -952,15 +1295,18 @@ struct WebWallpaperWin32::Impl {
             { "maxHeight", h },
             { "everyNthFrame", 1 },
         };
-        std::wstring wParams = Utf8ToWide(params.dump());
-        auto*        cb      = new ComHandler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
+        std::wstring            wParams = Utf8ToWide(params.dump());
+        std::weak_ptr<Impl>     weak    = weak_from_this();
+        auto*                   cb      = new ComHandler<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler,
                                        &kIidCdpMethod, HRESULT, LPCWSTR>(
-            [this](HRESULT hr, LPCWSTR /*res*/) -> HRESULT {
+            [weak](HRESULT hr, LPCWSTR /*res*/) -> HRESULT {
+                auto self = weak.lock();
+                if (! self) return S_OK;
                 if (FAILED(hr)) {
                     DIAG_ERROR("WebView2", "Page.startScreencast failed: hr=0x%08lX", static_cast<unsigned long>(hr));
                     LOG_ERROR("WebView2 Page.startScreencast failed: 0x%08lX", static_cast<unsigned long>(hr));
                     if (hr != E_INVALIDARG) {
-                        screencastActive = false;
+                        self->screencastActive = false;
                     }
                 } else {
                     DIAG_INFO("WebView2", "Page.startScreencast OK");
@@ -1022,18 +1368,24 @@ struct WebWallpaperWin32::Impl {
         if (! stream) return;
         captureInFlight = true;
 
-        auto* cb = new ComHandler<ICoreWebView2CapturePreviewCompletedHandler,
-                                  &kIidCapturePreview, HRESULT>(
-            [this, stream](HRESULT hr) -> HRESULT {
-                captureInFlight = false;
-                ++fallbackCaptures;
+        std::weak_ptr<Impl> weak = weak_from_this();
+        auto*               cb   = new ComHandler<ICoreWebView2CapturePreviewCompletedHandler,
+                                   &kIidCapturePreview, HRESULT>(
+            [weak, stream](HRESULT hr) -> HRESULT {
+                auto self = weak.lock();
+                if (! self) {
+                    stream->Release();
+                    return S_OK;
+                }
+                self->captureInFlight = false;
+                uint64_t fbCount      = ++self->fallbackCaptures;
                 if (FAILED(hr)) {
-                    if (fallbackCaptures <= 5) {
+                    if (fbCount <= 5) {
                         DIAG_WARN("WebView2", "CapturePreview fallback #%llu failed: hr=0x%08lX",
-                                  static_cast<unsigned long long>(fallbackCaptures),
+                                  static_cast<unsigned long long>(fbCount),
                                   static_cast<unsigned long>(hr));
                     }
-                } else if (! closing.load()) {
+                } else if (! self->closing.load()) {
                     STATSTG stat {};
                     if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0 &&
                         stat.cbSize.QuadPart < 32 * 1024 * 1024) {
@@ -1043,28 +1395,12 @@ struct WebWallpaperWin32::Impl {
                         ULONG                read = 0;
                         if (SUCCEEDED(stream->Read(bytes.data(), static_cast<ULONG>(bytes.size()), &read)) &&
                             read > 0) {
-                            int      w = 0, h = 0, ch = 0;
-                            stbi_uc* rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(read), &w, &h, &ch, 4);
-                            if (rgba) {
-                                if (fallbackCaptures <= 3) {
-                                    int  maxRgb   = 0;
-                                    int  avgLuma  = 0;
-                                    bool allBlack = SampleRgbaBlackCheck(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h), maxRgb, avgLuma);
-                                    DIAG_INFO("WebView2", "CapturePreview fallback #%llu: %dx%d bytes=%lu allBlack=%d maxRgb=%d avgLuma=%d",
-                                              static_cast<unsigned long long>(fallbackCaptures),
-                                              w, h, static_cast<unsigned long>(read), allBlack ? 1 : 0, maxRgb, avgLuma);
-                                }
-                                StoreDecodedRgba(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h), "CapturePreview");
-                                stbi_image_free(rgba);
-                            } else if (fallbackCaptures <= 5) {
-                                DIAG_WARN("WebView2", "CapturePreview fallback #%llu stbi decode failed (bytes=%lu)",
-                                          static_cast<unsigned long long>(fallbackCaptures),
-                                          static_cast<unsigned long>(read));
-                            }
+                            bytes.resize(read);
+                            self->EnqueueDecodeJpegBytes(std::move(bytes), "CapturePreview");
                         }
-                    } else if (fallbackCaptures <= 5) {
+                    } else if (fbCount <= 5) {
                         DIAG_WARN("WebView2", "CapturePreview fallback #%llu returned empty stream (size=%llu)",
-                                  static_cast<unsigned long long>(fallbackCaptures),
+                                  static_cast<unsigned long long>(fbCount),
                                   static_cast<unsigned long long>(stat.cbSize.QuadPart));
                     }
                 }
@@ -1093,49 +1429,39 @@ struct WebWallpaperWin32::Impl {
 
     void OnScreencastFrame(LPCWSTR jsonWide) {
         if (! jsonWide || closing.load()) return;
-        try {
-            auto j          = nlohmann::json::parse(WideToUtf8(jsonWide));
-            bool hasSession = j.contains("sessionId");
-            int  sessionId  = hasSession ? j["sessionId"].get<int>() : 0;
+        const wchar_t* dataPtr    = nullptr;
+        std::size_t    dataLen    = 0;
+        bool           hasSession = false;
+        int            sessionId  = 0;
+        if (! ExtractScreencastFieldsWide(jsonWide, dataPtr, dataLen, hasSession, sessionId)) {
+            return;
+        }
 
-            if (j.contains("data") && j["data"].is_string()) {
-                auto encoded = Base64Decode(j["data"].get_ref<const std::string&>());
-                if (! encoded.empty()) {
-                    int      w = 0, h = 0, ch = 0;
-                    stbi_uc* rgba = stbi_load_from_memory(
-                        encoded.data(), static_cast<int>(encoded.size()), &w, &h, &ch, 4);
-                    if (rgba) {
-                        ++screencastFrames;
-                        lastScreencastFrameTime = std::chrono::steady_clock::now();
-                        StoreDecodedRgba(rgba, static_cast<uint32_t>(w), static_cast<uint32_t>(h), "Screencast");
-                        stbi_image_free(rgba);
-                    }
-                }
-            }
+        if (dataPtr && dataLen > 0) {
+            lastScreencastFrameTime = std::chrono::steady_clock::now();
+            EnqueueDecodeBase64Wide(dataPtr, dataLen, "Screencast");
+        }
 
-            if (hasSession && webView && ! paused.load()) {
-                // Pace CDP Page.screencastFrameAck to targetFps so Chromium does not encode/readback
-                // at 60/144Hz when the LCD only needs 10-30fps.
-                const uint32_t fps = std::clamp<uint32_t>(targetFps.load(), 1u, 60u);
-                const int64_t  minPeriodMs = std::max<int64_t>(16, 1000 / static_cast<int64_t>(fps));
-                auto           now         = std::chrono::steady_clock::now();
-                int64_t        elapsedMs   = (lastAckSentTime.time_since_epoch().count() == 0)
-                                                 ? minPeriodMs
-                                                 : std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                       now - lastAckSentTime)
-                                                       .count();
-                HWND h = hwnd.load();
-                if (elapsedMs >= minPeriodMs || ! h) {
-                    SendScreencastAckNow(sessionId);
-                } else {
-                    UINT delayMs        = static_cast<UINT>(std::max<int64_t>(1, minPeriodMs - elapsedMs));
-                    pendingAckSessionId = sessionId;
-                    pendingAck          = true;
-                    SetTimer(h, 2, delayMs, nullptr);
-                }
+        if (hasSession && webView && ! paused.load()) {
+            // Pace CDP Page.screencastFrameAck to targetFps so Chromium does not encode/readback
+            // at 60/144Hz when the LCD only needs 10-30fps.
+            const uint32_t fps         = std::clamp<uint32_t>(targetFps.load(), 1u, 60u);
+            const int64_t  minPeriodMs = std::max<int64_t>(16, 1000 / static_cast<int64_t>(fps));
+            auto           now         = std::chrono::steady_clock::now();
+            int64_t        elapsedMs   = (lastAckSentTime.time_since_epoch().count() == 0)
+                                             ? minPeriodMs
+                                             : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   now - lastAckSentTime)
+                                                   .count();
+            HWND h = hwnd.load();
+            if (elapsedMs >= minPeriodMs || ! h) {
+                SendScreencastAckNow(sessionId);
+            } else {
+                UINT delayMs        = static_cast<UINT>(std::max<int64_t>(1, minPeriodMs - elapsedMs));
+                pendingAckSessionId = sessionId;
+                pendingAck          = true;
+                SetTimer(h, 2, delayMs, nullptr);
             }
-        } catch (const std::exception& ex) {
-            LOG_ERROR("WebView2 screencastFrame parse error: %s", ex.what());
         }
     }
 
@@ -1143,23 +1469,27 @@ struct WebWallpaperWin32::Impl {
         if (! webView) return;
         // Many Web wallpapers (e.g. Spine WebGL) size their <canvas> via HTML width/height attributes once
         // on startup and read canvas.clientWidth inside a global resize() function without CSS 100vw/100vh
-        // or a window 'resize' listener. Sync unsized canvases to the new viewport before invoking resize().
+        // or a window 'resize' listener. Only sync unsized canvases when a global window.resize() exists
+        // to update WebGL gl.viewport(); otherwise mutating canvas.width/height corrupts fixed-viewport WebGL!
         static constexpr const wchar_t* kResizeJs = LR"JS(
 (function() {
     function run() {
-        var iw = window.innerWidth, ih = window.innerHeight;
-        if (iw > 0 && ih > 0) {
-            var list = document.querySelectorAll('canvas');
-            for (var i = 0; i < list.length; i++) {
-                var c = list[i];
-                if (!c.style.width && !c.style.height) {
-                    if (c.width !== iw) c.width = iw;
-                    if (c.height !== ih) c.height = ih;
+        var hasGlobalResize = (typeof window.resize === 'function');
+        if (hasGlobalResize) {
+            var iw = window.innerWidth, ih = window.innerHeight;
+            if (iw > 0 && ih > 0) {
+                var list = document.querySelectorAll('canvas');
+                for (var i = 0; i < list.length; i++) {
+                    var c = list[i];
+                    if (!c.style.width && !c.style.height) {
+                        if (c.width !== iw) c.width = iw;
+                        if (c.height !== ih) c.height = ih;
+                    }
                 }
             }
         }
         try { window.dispatchEvent(new Event('resize')); } catch (e) {}
-        if (typeof window.resize === 'function') {
+        if (hasGlobalResize) {
             try { window.resize(); } catch (e) {}
         }
     }
@@ -1170,22 +1500,50 @@ struct WebWallpaperWin32::Impl {
         webView->ExecuteScript(kResizeJs, nullptr);
     }
 
-    void OnStaResize(uint32_t w, uint32_t h) {
-        DIAG_INFO("WebView2", "OnStaResize %ux%u (fit=%d paused=%d)", w, h, fitMode.load(), paused.load() ? 1 : 0);
+    void ApplyControllerZoom(double zoomFactor) {
+        if (! controller) return;
+        HRESULT hr = controller->put_ZoomFactor(zoomFactor);
+        if (FAILED(hr)) {
+            DIAG_WARN("WebView2", "put_ZoomFactor(%.4f) failed: hr=0x%08lX",
+                      zoomFactor, static_cast<unsigned long>(hr));
+        }
+    }
+
+    void OnStaResize() {
+        uint32_t w = 480, h = 480, lw = 480, lh = 480;
+        {
+            std::lock_guard<std::mutex> lk(cmdMutex);
+            w  = pendingWidth;
+            h  = pendingHeight;
+            lw = pendingLogicalWidth;
+            lh = pendingLogicalHeight;
+        }
         width.store(w);
         height.store(h);
-        uint32_t vpW = 0, vpH = 0;
-        ComputeViewportSize(vpW, vpH);
-        if (HWND h = hwnd.load()) {
-            SetWindowPos(h, nullptr, -32000, -32000, static_cast<int>(vpW), static_cast<int>(vpH),
+        logicalWidth.store(lw);
+        logicalHeight.store(lh);
+        uint32_t vpW = 0, vpH = 0, logVpW = 0, logVpH = 0;
+        double   zoomFactor = 1.0;
+        ComputeViewportAndZoom(vpW, vpH, logVpW, logVpH, zoomFactor);
+        const bool logicalChanged = (logVpW != appliedLogVpW || logVpH != appliedLogVpH);
+        appliedLogVpW = logVpW;
+        appliedLogVpH = logVpH;
+        DIAG_INFO("WebView2", "OnStaResize %ux%u logical=%ux%u vp=%ux%u logVp=%ux%u zoom=%.4f logChanged=%d (fit=%d paused=%d)",
+                  w, h, lw, lh, vpW, vpH, logVpW, logVpH, zoomFactor,
+                  logicalChanged ? 1 : 0, fitMode.load(), paused.load() ? 1 : 0);
+        if (HWND hWnd = hwnd.load()) {
+            SetWindowPos(hWnd, nullptr, -32000, -32000, static_cast<int>(vpW), static_cast<int>(vpH),
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if (controller) {
             RECT rc { 0, 0, static_cast<LONG>(vpW), static_cast<LONG>(vpH) };
             controller->put_Bounds(rc);
+            ApplyControllerZoom(zoomFactor);
         }
         if (webView) {
-            NotifyPageResize();
+            if (logicalChanged) {
+                NotifyPageResize();
+            }
             if (! paused.load()) {
                 StopScreencast();
                 StartScreencast();
@@ -1195,14 +1553,16 @@ struct WebWallpaperWin32::Impl {
 
     void OnStaApplyProps() {
         if (! webView) return;
-        std::string props;
+        std::vector<std::string> batch;
         {
             std::lock_guard<std::mutex> lk(cmdMutex);
-            props.swap(pendingPropsJson);
+            batch.swap(pendingPropsQueue);
         }
-        if (props.empty()) return;
-        std::wstring script = L"if(window.__wpeApplyProps){window.__wpeApplyProps(" + Utf8ToWide(props) + L");}";
-        webView->ExecuteScript(script.c_str(), nullptr);
+        for (const auto& props : batch) {
+            if (props.empty()) continue;
+            std::wstring script = L"if(window.__wpeApplyProps){window.__wpeApplyProps(" + Utf8ToWide(props) + L");}";
+            webView->ExecuteScript(script.c_str(), nullptr);
+        }
     }
 
     void OnStaPushSensors() {
@@ -1234,25 +1594,31 @@ struct WebWallpaperWin32::Impl {
 
     void OnStaPushAudio() {
         audioPending.store(false);
-        if (! webView || paused.load()) return;
+        if (! webView || paused.load() || ! hasAudioListener.load(std::memory_order_relaxed)) return;
         std::vector<float> arr;
         {
             std::lock_guard<std::mutex> lk(cmdMutex);
             arr.swap(pendingAudio128);
         }
         if (arr.size() != 128) return;
-        std::ostringstream oss;
-        oss << "if(window.__wpeHasAudioListener && window.__wpeHasAudioListener()){window.__wpePushAudio([";
-        for (std::size_t i = 0; i < 128; ++i) {
-            if (i > 0) oss << ',';
+        char        buf[1536];
+        char*       p   = buf;
+        char* const end = buf + sizeof(buf) - 16;
+        int         n   = std::snprintf(p, static_cast<std::size_t>(end - p), "window.__wpePushAudio([");
+        if (n <= 0) return;
+        p += n;
+        for (std::size_t i = 0; i < 128 && p < end; ++i) {
+            if (i > 0) *p++ = ',';
             int scaled = static_cast<int>(std::lround(std::clamp(arr[i], 0.0f, 4.0f) * 1000.0f));
-            if (scaled == 0)
-                oss << '0';
-            else
-                oss << (scaled / 1000.0f);
+            if (scaled == 0) {
+                *p++ = '0';
+            } else {
+                int w = std::snprintf(p, static_cast<std::size_t>(end - p), "%d.%03d", scaled / 1000, scaled % 1000);
+                if (w > 0) p += w;
+            }
         }
-        oss << "]);}";
-        std::wstring wScript = Utf8ToWide(oss.str());
+        std::memcpy(p, "]);", 4);
+        std::wstring wScript = Utf8ToWide(std::string(buf, static_cast<std::size_t>(p - buf + 3)));
         webView->ExecuteScript(wScript.c_str(), nullptr);
     }
 
@@ -1267,16 +1633,26 @@ struct WebWallpaperWin32::Impl {
             screencastReceiver->Release();
             screencastReceiver = nullptr;
         }
+        if (webView) {
+            if (hasNavToken) {
+                webView->remove_NavigationCompleted(navToken);
+                hasNavToken = false;
+            }
+            if (hasWebMessageToken) {
+                webView->remove_WebMessageReceived(webMessageToken);
+                hasWebMessageToken = false;
+            }
+            if (hasProcessFailedToken) {
+                webView->remove_ProcessFailed(processFailedToken);
+                hasProcessFailedToken = false;
+            }
+        }
         if (controller) {
             controller->Close();
             controller->Release();
             controller = nullptr;
         }
         if (webView) {
-            if (hasProcessFailedToken) {
-                webView->remove_ProcessFailed(processFailedToken);
-                hasProcessFailedToken = false;
-            }
             webView->Release();
             webView = nullptr;
         }
@@ -1321,10 +1697,14 @@ struct WebWallpaperWin32::Impl {
             ctrl3->Release();
         }
 
-        uint32_t vpW = 0, vpH = 0;
-        ComputeViewportSize(vpW, vpH);
+        uint32_t vpW = 0, vpH = 0, logVpW = 0, logVpH = 0;
+        double   zoomFactor = 1.0;
+        ComputeViewportAndZoom(vpW, vpH, logVpW, logVpH, zoomFactor);
+        appliedLogVpW = logVpW;
+        appliedLogVpH = logVpH;
         RECT bounds { 0, 0, static_cast<LONG>(vpW), static_cast<LONG>(vpH) };
         controller->put_Bounds(bounds);
+        ApplyControllerZoom(zoomFactor);
         controller->put_IsVisible(TRUE);
 
         // Configure quiet settings
@@ -1357,23 +1737,66 @@ struct WebWallpaperWin32::Impl {
             wv3->Release();
         }
 
-        // Diagnostic hook for Chromium browser / GPU / renderer process crashes (very common on lock screen)
+        // Diagnostic & recovery hook for Chromium browser / GPU / renderer process crashes
         {
+            std::weak_ptr<Impl> weak = weak_from_this();
             auto* pfHandler = new ComHandler<ICoreWebView2ProcessFailedEventHandler,
                                              &kIidProcessFailed, ICoreWebView2*,
                                              ICoreWebView2ProcessFailedEventArgs*>(
-                [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                [weak](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
                     COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                     if (args) args->get_ProcessFailedKind(&kind);
                     DIAG_ERROR("WebView2", "ProcessFailed event! kind=%d (%s)",
                                static_cast<int>(kind),
                                DiagDescribeProcessContext().c_str());
+                    auto self = weak.lock();
+                    if (! self || self->closing.load()) return S_OK;
+                    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                        self->open.store(false);
+                        self->screencastActive = false;
+                    } else if (self->webView && self->processFailedReloads < 3) {
+                        ++self->processFailedReloads;
+                        self->screencastActive = false;
+                        self->hasAudioListener.store(false);
+                        DIAG_WARN("WebView2", "Auto-reloading WebView2 after ProcessFailed (attempt %d/3)",
+                                  self->processFailedReloads);
+                        self->webView->Reload();
+                        if (! self->paused.load()) self->StartScreencast();
+                    } else {
+                        self->open.store(false);
+                    }
                     return S_OK;
                 });
             if (SUCCEEDED(webView->add_ProcessFailed(pfHandler, &processFailedToken))) {
                 hasProcessFailedToken = true;
             }
             pfHandler->Release();
+        }
+
+        // Listen for bridge postMessage notifications (e.g. audio listener registration)
+        {
+            std::weak_ptr<Impl> weak = weak_from_this();
+            auto* msgHandler = new ComHandler<ICoreWebView2WebMessageReceivedEventHandler,
+                                              &kIidWebMessageReceived, ICoreWebView2*,
+                                              ICoreWebView2WebMessageReceivedEventArgs*>(
+                [weak](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                    auto self = weak.lock();
+                    if (! self || ! args || self->closing.load()) return S_OK;
+                    LPWSTR msgStr = nullptr;
+                    if (SUCCEEDED(args->TryGetWebMessageAsString(&msgStr)) && msgStr) {
+                        if (wcscmp(msgStr, L"__wpe_audio:1") == 0) {
+                            self->hasAudioListener.store(true, std::memory_order_relaxed);
+                        } else if (wcscmp(msgStr, L"__wpe_audio:0") == 0) {
+                            self->hasAudioListener.store(false, std::memory_order_relaxed);
+                        }
+                        CoTaskMemFree(msgStr);
+                    }
+                    return S_OK;
+                });
+            if (SUCCEEDED(webView->add_WebMessageReceived(msgHandler, &webMessageToken))) {
+                hasWebMessageToken = true;
+            }
+            msgHandler->Release();
         }
 
         // Inject Wallpaper Engine Web API shim + initial properties before document scripts execute
@@ -1387,14 +1810,16 @@ struct WebWallpaperWin32::Impl {
         // Hook CDP Page.screencastFrame for continuous GPU-composited offscreen frames
         if (SUCCEEDED(webView->GetDevToolsProtocolEventReceiver(L"Page.screencastFrame", &screencastReceiver)) &&
             screencastReceiver) {
+            std::weak_ptr<Impl> weak = weak_from_this();
             auto* evHandler = new ComHandler<ICoreWebView2DevToolsProtocolEventReceivedEventHandler,
                                              &kIidCdpEvent, ICoreWebView2*,
                                              ICoreWebView2DevToolsProtocolEventReceivedEventArgs*>(
-                [this](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT {
-                    if (! args) return S_OK;
+                [weak](ICoreWebView2*, ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT {
+                    auto self = weak.lock();
+                    if (! self || ! args) return S_OK;
                     LPWSTR json = nullptr;
                     if (SUCCEEDED(args->get_ParameterObjectAsJson(&json)) && json) {
-                        OnScreencastFrame(json);
+                        self->OnScreencastFrame(json);
                         CoTaskMemFree(json);
                     }
                     return S_OK;
@@ -1404,40 +1829,59 @@ struct WebWallpaperWin32::Impl {
         }
 
         // Start screencast on NavigationCompleted too (ensures first frame is always captured)
-        auto* navHandler = new ComHandler<ICoreWebView2NavigationCompletedEventHandler,
-                                          &kIidNavCompleted, ICoreWebView2*,
-                                          ICoreWebView2NavigationCompletedEventArgs*>(
-            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-                BOOL                       isSuccess = FALSE;
-                COREWEBVIEW2_WEB_ERROR_STATUS webErr = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-                if (args) {
-                    args->get_IsSuccess(&isSuccess);
-                    args->get_WebErrorStatus(&webErr);
-                }
-                DIAG_INFO("WebView2", "NavigationCompleted isSuccess=%d webErr=%d paused=%d screencastActive=%d scFrames=%llu",
-                          isSuccess ? 1 : 0, static_cast<int>(webErr),
-                          paused.load() ? 1 : 0, screencastActive ? 1 : 0,
-                          static_cast<unsigned long long>(screencastFrames));
-                if (! closing.load()) {
-                    std::string cachedSensors;
-                    {
-                        std::lock_guard<std::mutex> lk(cmdMutex);
-                        cachedSensors = lastSensorsJson;
+        {
+            std::weak_ptr<Impl> weak = weak_from_this();
+            auto* navHandler = new ComHandler<ICoreWebView2NavigationCompletedEventHandler,
+                                              &kIidNavCompleted, ICoreWebView2*,
+                                              ICoreWebView2NavigationCompletedEventArgs*>(
+                [weak](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                    auto self = weak.lock();
+                    if (! self) return S_OK;
+                    BOOL                          isSuccess = FALSE;
+                    COREWEBVIEW2_WEB_ERROR_STATUS webErr    = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                    if (args) {
+                        args->get_IsSuccess(&isSuccess);
+                        args->get_WebErrorStatus(&webErr);
                     }
-                    if (! cachedSensors.empty() && webView) {
-                        std::wstring s = L"if(window.__wpePushSensors){window.__wpePushSensors(" + Utf8ToWide(cachedSensors) + L");}";
-                        webView->ExecuteScript(s.c_str(), nullptr);
+                    DIAG_INFO("WebView2", "NavigationCompleted isSuccess=%d webErr=%d paused=%d screencastActive=%d scFrames=%llu",
+                              isSuccess ? 1 : 0, static_cast<int>(webErr),
+                              self->paused.load() ? 1 : 0, self->screencastActive ? 1 : 0,
+                              static_cast<unsigned long long>(self->screencastFrames.load()));
+                    if (! self->closing.load()) {
+                        if (self->controller) {
+                            uint32_t curVpW = 0, curVpH = 0, curLogVpW = 0, curLogVpH = 0;
+                            double   desiredZoom = 1.0;
+                            self->ComputeViewportAndZoom(curVpW, curVpH, curLogVpW, curLogVpH, desiredZoom);
+                            double actualZoom = 1.0;
+                            self->controller->get_ZoomFactor(&actualZoom);
+                            if (std::abs(actualZoom - desiredZoom) > 1e-3) {
+                                DIAG_INFO("WebView2", "NavigationCompleted re-applying zoom %.4f (was %.4f)",
+                                          desiredZoom, actualZoom);
+                                self->ApplyControllerZoom(desiredZoom);
+                                self->NotifyPageResize();
+                            }
+                        }
+                        std::string cachedSensors;
+                        {
+                            std::lock_guard<std::mutex> lk(self->cmdMutex);
+                            cachedSensors = self->lastSensorsJson;
+                        }
+                        if (! cachedSensors.empty() && self->webView) {
+                            std::wstring s = L"if(window.__wpePushSensors){window.__wpePushSensors(" + Utf8ToWide(cachedSensors) + L");}";
+                            self->webView->ExecuteScript(s.c_str(), nullptr);
+                        }
                     }
-                }
-                if (! paused.load() && ! closing.load()) {
-                    if (! screencastActive) StartScreencast();
-                    TriggerCapturePreviewFallback();
-                }
-                return S_OK;
-            });
-        EventRegistrationToken navTok {};
-        webView->add_NavigationCompleted(navHandler, &navTok);
-        navHandler->Release();
+                    if (! self->paused.load() && ! self->closing.load()) {
+                        if (! self->screencastActive) self->StartScreencast();
+                        self->TriggerCapturePreviewFallback();
+                    }
+                    return S_OK;
+                });
+            if (SUCCEEDED(webView->add_NavigationCompleted(navHandler, &navToken))) {
+                hasNavToken = true;
+            }
+            navHandler->Release();
+        }
 
         // Fallback timer for completely static web pages (every 600ms if no screencast frame)
         if (HWND h = hwnd.load()) SetTimer(h, 1, 600, nullptr);
@@ -1470,10 +1914,16 @@ struct WebWallpaperWin32::Impl {
         env = createdEnv;
         env->AddRef();
 
+        std::weak_ptr<Impl> weak = weak_from_this();
         auto* ctrlHandler = new ComHandler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
                                            &kIidCtrlCompleted, HRESULT, ICoreWebView2Controller*>(
-            [this](HRESULT cHr, ICoreWebView2Controller* ctrl) -> HRESULT {
-                OnControllerCreated(cHr, ctrl);
+            [weak](HRESULT cHr, ICoreWebView2Controller* ctrl) -> HRESULT {
+                auto self = weak.lock();
+                if (! self) {
+                    if (ctrl) ctrl->Close();
+                    return S_OK;
+                }
+                self->OnControllerCreated(cHr, ctrl);
                 return S_OK;
             });
         HRESULT r = env->CreateCoreWebView2Controller(hwnd.load(), ctrlHandler);
@@ -1486,11 +1936,19 @@ struct WebWallpaperWin32::Impl {
 
     void WorkerMain() {
         struct ExitFlagGuard {
-            std::atomic<bool>& flag;
-            ~ExitFlagGuard() { flag.store(true); }
-        } exitGuard { workerExited };
+            Impl& impl;
+            ~ExitFlagGuard() {
+                impl.StopDecodeThread();
+                {
+                    std::lock_guard<std::mutex> lk(impl.exitMutex);
+                    impl.workerExited.store(true);
+                }
+                impl.exitCv.notify_all();
+            }
+        } exitGuard { *this };
 
         try {
+            StartDecodeThread();
             WorkerMainBody();
         } catch (const std::exception& ex) {
             DIAG_ERROR("WebView2", "WorkerMain uncaught std::exception: %s", ex.what());
@@ -1534,7 +1992,11 @@ struct WebWallpaperWin32::Impl {
             nullptr,
             GetModuleHandleW(nullptr),
             this);
-        hwnd.store(createdHwnd);
+        {
+            std::lock_guard<std::mutex> lk(exitMutex);
+            hwnd.store(createdHwnd);
+        }
+        exitCv.notify_all();
         if (! createdHwnd) {
             SignalInitResult(false, "Failed to create offscreen WebView2 host window", "WEBVIEW2_INIT_FAILED");
             OleUninitialize();
@@ -1570,10 +2032,13 @@ struct WebWallpaperWin32::Impl {
                   WideToUtf8(userDataDir.c_str()).c_str(), WideToUtf8(browserArgs.c_str()).c_str());
         auto* envOpts = new SimpleEnvOptions(browserArgs);
 
+        std::weak_ptr<Impl> weak = weak_from_this();
         auto* envHandler = new ComHandler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
                                           &kIidEnvCompleted, HRESULT, ICoreWebView2Environment*>(
-            [this](HRESULT eHr, ICoreWebView2Environment* createdEnv) -> HRESULT {
-                OnEnvCreated(eHr, createdEnv);
+            [weak](HRESULT eHr, ICoreWebView2Environment* createdEnv) -> HRESULT {
+                auto self = weak.lock();
+                if (! self) return S_OK;
+                self->OnEnvCreated(eHr, createdEnv);
                 return S_OK;
             });
 
@@ -1668,13 +2133,9 @@ struct WebWallpaperWin32::Impl {
         }
         OleUninitialize();
 
-        // Best-effort cleanup of per-process temporary WebView2 user-data directory using Win32 API
+        // Async cleanup of per-process temporary WebView2 user-data directory so Close() never stalls.
         if (! userDataDir.empty()) {
-            for (int attempt = 0; attempt < 3; ++attempt) {
-                RemoveDirectoryTreeWin32(userDataDir);
-                if (GetFileAttributesW(userDataDir.c_str()) == INVALID_FILE_ATTRIBUTES) break;
-                Sleep(120);
-            }
+            StartAsyncRemoveDirectoryTree(userDataDir);
         }
     }
 };
@@ -1691,10 +2152,7 @@ void WebWallpaperWin32::SetFitMode(int fitMode) {
     int  clamped = (fitMode == 1 || fitMode == 2) ? fitMode : 0;
     HWND h       = m_impl->hwnd.load();
     if (m_impl->fitMode.exchange(clamped) != clamped && m_impl->open.load() && h) {
-        PostMessageW(h,
-                     WM_WPE_RESIZE,
-                     static_cast<WPARAM>(m_impl->width.load()),
-                     static_cast<LPARAM>(m_impl->height.load()));
+        PostMessageW(h, WM_WPE_RESIZE, 0, 0);
     }
 }
 
@@ -1720,20 +2178,36 @@ uint32_t WebWallpaperWin32::Height() const { return m_impl ? m_impl->height.load
 
 bool WebWallpaperWin32::Open(const std::string& wallpaperDirUtf8, const std::string& entryFileUtf8,
                              uint32_t width, uint32_t height, const std::string& initialPropsJson,
-                             std::string& outError, std::string& outCode) {
+                             std::string& outError, std::string& outCode,
+                             uint32_t logicalWidth, uint32_t logicalHeight) {
     Close();
 
     m_impl->closing.store(false);
     m_impl->open.store(false);
     m_impl->paused.store(false);
-    m_impl->openedAt            = std::chrono::steady_clock::now();
-    m_impl->screencastFrames    = 0;
-    m_impl->fallbackCaptures    = 0;
-    m_impl->aspectDrops         = 0;
-    m_impl->loggedFirstNonBlack = false;
-    m_impl->loggedBlackStreak   = false;
-    m_impl->width.store(std::clamp<uint32_t>(width, 64, 2048));
-    m_impl->height.store(std::clamp<uint32_t>(height, 64, 2048));
+    m_impl->hasAudioListener.store(false);
+    m_impl->openedAt             = std::chrono::steady_clock::now();
+    m_impl->screencastFrames.store(0);
+    m_impl->fallbackCaptures.store(0);
+    m_impl->aspectDrops          = 0;
+    m_impl->processFailedReloads = 0;
+    m_impl->loggedFirstNonBlack  = false;
+    m_impl->loggedBlackStreak    = false;
+    const uint32_t cw           = std::clamp<uint32_t>(width, 64, 2048);
+    const uint32_t ch           = std::clamp<uint32_t>(height, 64, 2048);
+    const uint32_t clw          = logicalWidth > 0 ? std::clamp<uint32_t>(logicalWidth, 64, 2048) : cw;
+    const uint32_t clh          = logicalHeight > 0 ? std::clamp<uint32_t>(logicalHeight, 64, 2048) : ch;
+    m_impl->width.store(cw);
+    m_impl->height.store(ch);
+    m_impl->logicalWidth.store(clw);
+    m_impl->logicalHeight.store(clh);
+    {
+        std::lock_guard<std::mutex> lk(m_impl->cmdMutex);
+        m_impl->pendingWidth         = cw;
+        m_impl->pendingHeight        = ch;
+        m_impl->pendingLogicalWidth  = clw;
+        m_impl->pendingLogicalHeight = clh;
+    }
     m_impl->initialPropsJson = initialPropsJson;
     m_impl->wallpaperDirWide = Utf8ToWide(wallpaperDirUtf8);
 
@@ -1784,12 +2258,22 @@ bool WebWallpaperWin32::Open(const std::string& wallpaperDirUtf8, const std::str
     return true;
 }
 
-bool WebWallpaperWin32::Resize(uint32_t width, uint32_t height) {
+bool WebWallpaperWin32::Resize(uint32_t width, uint32_t height,
+                               uint32_t logicalWidth, uint32_t logicalHeight) {
     if (! m_impl || ! m_impl->open.load()) return false;
-    uint32_t w = std::clamp<uint32_t>(width, 64, 2048);
-    uint32_t h = std::clamp<uint32_t>(height, 64, 2048);
+    const uint32_t w  = std::clamp<uint32_t>(width, 64, 2048);
+    const uint32_t h  = std::clamp<uint32_t>(height, 64, 2048);
+    const uint32_t lw = logicalWidth > 0 ? std::clamp<uint32_t>(logicalWidth, 64, 2048) : w;
+    const uint32_t lh = logicalHeight > 0 ? std::clamp<uint32_t>(logicalHeight, 64, 2048) : h;
+    {
+        std::lock_guard<std::mutex> lk(m_impl->cmdMutex);
+        m_impl->pendingWidth         = w;
+        m_impl->pendingHeight        = h;
+        m_impl->pendingLogicalWidth  = lw;
+        m_impl->pendingLogicalHeight = lh;
+    }
     if (HWND wnd = m_impl->hwnd.load()) {
-        PostMessageW(wnd, WM_WPE_RESIZE, static_cast<WPARAM>(w), static_cast<LPARAM>(h));
+        PostMessageW(wnd, WM_WPE_RESIZE, 0, 0);
     }
     return true;
 }
@@ -1798,7 +2282,7 @@ void WebWallpaperWin32::SetProperties(const std::string& changedPropsJson) {
     if (! m_impl || ! m_impl->open.load() || changedPropsJson.empty()) return;
     {
         std::lock_guard<std::mutex> lk(m_impl->cmdMutex);
-        m_impl->pendingPropsJson = changedPropsJson;
+        m_impl->pendingPropsQueue.push_back(changedPropsJson);
     }
     if (HWND wnd = m_impl->hwnd.load()) {
         PostMessageW(wnd, WM_WPE_PROPS, 0, 0);
@@ -1827,6 +2311,7 @@ void WebWallpaperWin32::SetPaused(bool paused) {
 
 void WebWallpaperWin32::FeedAudioSpectrum(const AudioSpectrumData& audio) {
     if (! m_impl || ! m_impl->open.load() || m_impl->paused.load()) return;
+    if (! m_impl->hasAudioListener.load(std::memory_order_relaxed)) return;
     auto          now           = std::chrono::steady_clock::now();
     const int64_t fps           = static_cast<int64_t>(std::clamp<uint32_t>(m_impl->targetFps.load(), 1u, 60u));
     const int64_t minIntervalMs = std::clamp<int64_t>((1000 / fps) - 8, 14, 32);
@@ -1854,8 +2339,7 @@ void WebWallpaperWin32::FeedAudioSpectrum(const AudioSpectrumData& audio) {
 bool WebWallpaperWin32::RenderFrame(double /*deltaSec*/) {
     if (! m_impl || ! m_impl->open.load()) return false;
 
-    std::vector<uint8_t> frameCopy;
-    uint32_t             w = 0, h = 0;
+    uint32_t w = 0, h = 0;
     {
         std::lock_guard<std::mutex> lk(m_impl->frameMutex);
         if (m_impl->latestBgra.empty() || m_impl->latestW == 0 || m_impl->latestH == 0) {
@@ -1864,14 +2348,14 @@ bool WebWallpaperWin32::RenderFrame(double /*deltaSec*/) {
         if (m_impl->latestGen == m_impl->deliveredGen) {
             return true; // No new composited frame yet
         }
-        frameCopy            = m_impl->latestBgra;
+        m_impl->renderBgra.swap(m_impl->latestBgra);
         w                    = m_impl->latestW;
         h                    = m_impl->latestH;
         m_impl->deliveredGen = m_impl->latestGen;
     }
 
-    if (m_impl->frameConsumer && ! frameCopy.empty()) {
-        m_impl->frameConsumer(frameCopy.data(), w, h, w * 4u);
+    if (m_impl->frameConsumer && ! m_impl->renderBgra.empty()) {
+        m_impl->frameConsumer(m_impl->renderBgra.data(), w, h, w * 4u);
     }
     return true;
 }
@@ -1882,34 +2366,38 @@ void WebWallpaperWin32::Close() {
     m_impl->open.store(false);
 
     if (m_impl->workerThread.joinable()) {
-        HWND wnd = m_impl->hwnd.load();
+        HWND wnd         = m_impl->hwnd.load();
+        bool postedClose = false;
         if (wnd) {
             PostMessageW(wnd, WM_WPE_CLOSE, 0, 0);
+            postedClose = true;
         } else {
             DWORD tid = m_impl->workerThreadId.load();
             if (tid != 0) PostThreadMessageW(tid, WM_QUIT, 0, 0);
         }
 
-        // Bounded wait so a hung STA/WebView2 call can never deadlock Close() or Open() timeout recovery.
-        constexpr int kWaitBudgetMs = 3000;
-        constexpr int kStepMs       = 20;
-        bool          postedClose   = (wnd != nullptr);
-        for (int waited = 0; waited < kWaitBudgetMs && ! m_impl->workerExited.load(); waited += kStepMs) {
-            if (! postedClose) {
-                HWND lateWnd = m_impl->hwnd.load();
-                if (lateWnd) {
-                    PostMessageW(lateWnd, WM_WPE_CLOSE, 0, 0);
-                    postedClose = true;
+        // Bounded condition-variable wait (zero Sleep polling) so Close() returns immediately on exit.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+        {
+            std::unique_lock<std::mutex> lk(m_impl->exitMutex);
+            while (! m_impl->workerExited.load()) {
+                if (! postedClose) {
+                    HWND lateWnd = m_impl->hwnd.load();
+                    if (lateWnd) {
+                        PostMessageW(lateWnd, WM_WPE_CLOSE, 0, 0);
+                        postedClose = true;
+                    }
+                }
+                if (m_impl->exitCv.wait_until(lk, deadline) == std::cv_status::timeout) {
+                    break;
                 }
             }
-            Sleep(kStepMs);
         }
 
         if (m_impl->workerExited.load()) {
             m_impl->workerThread.join();
         } else {
-            DIAG_ERROR("WebView2", "Close(): workerThread did not exit within %dms; detaching to prevent deadlock",
-                       kWaitBudgetMs);
+            DIAG_ERROR("WebView2", "Close(): workerThread did not exit within 3000ms; detaching to prevent deadlock");
             m_impl->workerThread.detach();
 
             // Allocate a fresh Impl preserving configuration so subsequent Open() never races with the detached thread.

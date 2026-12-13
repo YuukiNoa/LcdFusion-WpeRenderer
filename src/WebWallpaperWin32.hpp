@@ -36,8 +36,10 @@ public:
 
     bool Open(const std::string& wallpaperDirUtf8, const std::string& entryFileUtf8,
               uint32_t width, uint32_t height, const std::string& initialPropsJson,
-              std::string& outError, std::string& outCode);
-    bool Resize(uint32_t width, uint32_t height);
+              std::string& outError, std::string& outCode,
+              uint32_t logicalWidth = 0, uint32_t logicalHeight = 0);
+    bool Resize(uint32_t width, uint32_t height,
+                uint32_t logicalWidth = 0, uint32_t logicalHeight = 0);
     void SetProperties(const std::string& changedPropsJson);
     void SetSensors(const std::string& sensorsJson);
     void SetPaused(bool paused);

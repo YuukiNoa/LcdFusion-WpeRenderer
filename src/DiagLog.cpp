@@ -18,9 +18,14 @@ namespace lcdfusion_wpe
 namespace
 {
 
+constexpr uint64_t kMaxLogBytes = 5ULL * 1024ULL * 1024ULL;
+
 std::mutex   g_diagMutex;
+std::wstring g_logDir;
 std::wstring g_logPath;
-bool         g_inited = false;
+HANDLE       g_logHandle       = INVALID_HANDLE_VALUE;
+uint64_t     g_logBytesWritten = 0;
+bool         g_inited          = false;
 DiagIpcSink  g_ipcSink;
 
 std::string WideToUtf8Diag(const wchar_t* w) {
@@ -49,23 +54,54 @@ std::wstring ResolveLogDir() {
     return {};
 }
 
+void OpenLogHandleLocked() {
+    if (g_logHandle != INVALID_HANDLE_VALUE || g_logPath.empty()) return;
+    g_logHandle = CreateFileW(
+        g_logPath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (g_logHandle != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz {};
+        if (GetFileSizeEx(g_logHandle, &sz) && sz.QuadPart >= 0) {
+            g_logBytesWritten = static_cast<uint64_t>(sz.QuadPart);
+        }
+    }
+}
+
+void RotateLogIfNeededLocked() {
+    if (g_logPath.empty() || g_logBytesWritten <= kMaxLogBytes) return;
+    if (g_logHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_logHandle);
+        g_logHandle = INVALID_HANDLE_VALUE;
+    }
+    std::wstring prev = g_logDir + L"\\wpe-renderer.prev.log";
+    MoveFileExW(g_logPath.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+    g_logBytesWritten = 0;
+    OpenLogHandleLocked();
+}
+
 void EnsureInitLocked() {
     if (g_inited) return;
     g_inited = true;
 
-    std::wstring dir = ResolveLogDir();
-    if (dir.empty()) return;
+    g_logDir = ResolveLogDir();
+    if (g_logDir.empty()) return;
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(dir), ec);
-    g_logPath = dir + L"\\wpe-renderer.log";
+    std::filesystem::create_directories(std::filesystem::path(g_logDir), ec);
+    g_logPath = g_logDir + L"\\wpe-renderer.log";
 
     // Best-effort rotate when > 5 MB
     auto sz = std::filesystem::file_size(std::filesystem::path(g_logPath), ec);
-    if (! ec && sz > 5ULL * 1024ULL * 1024ULL) {
-        std::wstring prev = dir + L"\\wpe-renderer.prev.log";
+    if (! ec && sz > kMaxLogBytes) {
+        std::wstring prev = g_logDir + L"\\wpe-renderer.prev.log";
         MoveFileExW(g_logPath.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
+    OpenLogHandleLocked();
 }
 
 DWORD GetCurrentIntegrityRid() {
@@ -185,18 +221,22 @@ void DiagLog(const char* level, const char* category, const char* fmt, ...) {
         std::lock_guard<std::mutex> lk(g_diagMutex);
         EnsureInitLocked();
         if (! g_logPath.empty()) {
-            HANDLE h = CreateFileW(
-                g_logPath.c_str(),
-                FILE_APPEND_DATA,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
+            if (g_logHandle == INVALID_HANDLE_VALUE) {
+                OpenLogHandleLocked();
+            }
+            if (g_logHandle != INVALID_HANDLE_VALUE) {
                 DWORD written = 0;
-                WriteFile(h, fullLine.data(), static_cast<DWORD>(fullLine.size()), &written, nullptr);
-                CloseHandle(h);
+                if (WriteFile(g_logHandle,
+                              fullLine.data(),
+                              static_cast<DWORD>(fullLine.size()),
+                              &written,
+                              nullptr)) {
+                    g_logBytesWritten += written;
+                    RotateLogIfNeededLocked();
+                } else {
+                    CloseHandle(g_logHandle);
+                    g_logHandle = INVALID_HANDLE_VALUE;
+                }
             }
         }
         sinkCopy = g_ipcSink;

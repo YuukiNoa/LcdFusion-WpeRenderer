@@ -39,18 +39,7 @@ std::string HexHr(HRESULT hr) {
     return oss.str();
 }
 
-bool TryCreateDxgiDeviceManagerForLuid(int32_t luidHigh, uint32_t luidLow,
-                                       ID3D11Device**         outDevice,
-                                       IMFDXGIDeviceManager** outManager) {
-    *outDevice  = nullptr;
-    *outManager = nullptr;
-
-    HMODULE hDxgi   = LoadLibraryW(L"dxgi.dll");
-    HMODULE hD3d11  = LoadLibraryW(L"d3d11.dll");
-    HMODULE hMfplat = GetModuleHandleW(L"mfplat.dll");
-    if (! hMfplat) hMfplat = LoadLibraryW(L"mfplat.dll");
-    if (! hDxgi || ! hD3d11 || ! hMfplat) return false;
-
+struct DxgiVideoApi {
     using PfnCreateDXGIFactory1     = HRESULT(WINAPI*)(REFIID, void**);
     using PfnD3D11CreateDevice      = HRESULT(WINAPI*)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
                                                   const D3D_FEATURE_LEVEL*, UINT, UINT,
@@ -58,36 +47,69 @@ bool TryCreateDxgiDeviceManagerForLuid(int32_t luidHigh, uint32_t luidLow,
                                                   ID3D11DeviceContext**);
     using PfnMFCreateDXGIDevManager = HRESULT(WINAPI*)(UINT*, IMFDXGIDeviceManager**);
 
-    auto pfnCreateFactory =
-        reinterpret_cast<PfnCreateDXGIFactory1>(GetProcAddress(hDxgi, "CreateDXGIFactory1"));
-    auto pfnCreateDevice =
-        reinterpret_cast<PfnD3D11CreateDevice>(GetProcAddress(hD3d11, "D3D11CreateDevice"));
-    auto pfnCreateMgr = reinterpret_cast<PfnMFCreateDXGIDevManager>(
-        GetProcAddress(hMfplat, "MFCreateDXGIDeviceManager"));
-    if (! pfnCreateFactory || ! pfnCreateDevice || ! pfnCreateMgr) return false;
+    PfnCreateDXGIFactory1     createFactory { nullptr };
+    PfnD3D11CreateDevice      createDevice { nullptr };
+    PfnMFCreateDXGIDevManager createMgr { nullptr };
 
-    IDXGIFactory1* factory = nullptr;
-    if (FAILED(pfnCreateFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
-        ! factory) {
-        return false;
+    DxgiVideoApi() {
+        HMODULE hDxgi   = GetModuleHandleW(L"dxgi.dll");
+        if (! hDxgi) hDxgi = LoadLibraryW(L"dxgi.dll");
+        HMODULE hD3d11  = GetModuleHandleW(L"d3d11.dll");
+        if (! hD3d11) hD3d11 = LoadLibraryW(L"d3d11.dll");
+        HMODULE hMfplat = GetModuleHandleW(L"mfplat.dll");
+        if (! hMfplat) hMfplat = LoadLibraryW(L"mfplat.dll");
+        if (hDxgi) {
+            createFactory = reinterpret_cast<PfnCreateDXGIFactory1>(
+                GetProcAddress(hDxgi, "CreateDXGIFactory1"));
+        }
+        if (hD3d11) {
+            createDevice = reinterpret_cast<PfnD3D11CreateDevice>(
+                GetProcAddress(hD3d11, "D3D11CreateDevice"));
+        }
+        if (hMfplat) {
+            createMgr = reinterpret_cast<PfnMFCreateDXGIDevManager>(
+                GetProcAddress(hMfplat, "MFCreateDXGIDeviceManager"));
+        }
     }
+};
+
+const DxgiVideoApi& GetDxgiVideoApi() {
+    static const DxgiVideoApi kApi;
+    return kApi;
+}
+
+bool TryCreateDxgiDeviceManager(bool useLuid, int32_t luidHigh, uint32_t luidLow,
+                                ID3D11Device**         outDevice,
+                                IMFDXGIDeviceManager** outManager) {
+    *outDevice  = nullptr;
+    *outManager = nullptr;
+
+    const auto& api = GetDxgiVideoApi();
+    if (! api.createDevice || ! api.createMgr) return false;
 
     IDXGIAdapter1* targetAdapter = nullptr;
-    for (UINT idx = 0;; ++idx) {
-        IDXGIAdapter1* adapter = nullptr;
-        if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND || ! adapter) break;
-        DXGI_ADAPTER_DESC1 desc {};
-        if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
-            static_cast<int32_t>(desc.AdapterLuid.HighPart) == luidHigh &&
-            static_cast<uint32_t>(desc.AdapterLuid.LowPart) == luidLow) {
-            targetAdapter = adapter;
-            break;
+    if (useLuid) {
+        if (! api.createFactory) return false;
+        IDXGIFactory1* factory = nullptr;
+        if (FAILED(api.createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
+            ! factory) {
+            return false;
         }
-        adapter->Release();
+        for (UINT idx = 0;; ++idx) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND || ! adapter) break;
+            DXGI_ADAPTER_DESC1 desc {};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                static_cast<int32_t>(desc.AdapterLuid.HighPart) == luidHigh &&
+                static_cast<uint32_t>(desc.AdapterLuid.LowPart) == luidLow) {
+                targetAdapter = adapter;
+                break;
+            }
+            adapter->Release();
+        }
+        factory->Release();
+        if (! targetAdapter) return false;
     }
-    factory->Release();
-
-    if (! targetAdapter) return false;
 
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
@@ -95,31 +117,33 @@ bool TryCreateDxgiDeviceManagerForLuid(int32_t luidHigh, uint32_t luidLow,
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     };
+    const D3D_DRIVER_TYPE driverType =
+        targetAdapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
     ID3D11Device*        dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
-    HRESULT              hr  = pfnCreateDevice(targetAdapter,
-                                              D3D_DRIVER_TYPE_UNKNOWN,
-                                              nullptr,
-                                              D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                              levels,
-                                              static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
-                                              D3D11_SDK_VERSION,
-                                              &dev,
-                                              nullptr,
-                                              &ctx);
+    HRESULT              hr  = api.createDevice(targetAdapter,
+                                                driverType,
+                                                nullptr,
+                                                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                                levels,
+                                                static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+                                                D3D11_SDK_VERSION,
+                                                &dev,
+                                                nullptr,
+                                                &ctx);
     if (FAILED(hr) || ! dev) {
-        hr = pfnCreateDevice(targetAdapter,
-                             D3D_DRIVER_TYPE_UNKNOWN,
-                             nullptr,
-                             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                             levels,
-                             static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
-                             D3D11_SDK_VERSION,
-                             &dev,
-                             nullptr,
-                             &ctx);
+        hr = api.createDevice(targetAdapter,
+                              driverType,
+                              nullptr,
+                              D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                              levels,
+                              static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+                              D3D11_SDK_VERSION,
+                              &dev,
+                              nullptr,
+                              &ctx);
     }
-    targetAdapter->Release();
+    if (targetAdapter) targetAdapter->Release();
     if (ctx) ctx->Release();
     if (FAILED(hr) || ! dev) return false;
 
@@ -133,7 +157,7 @@ bool TryCreateDxgiDeviceManagerForLuid(int32_t luidHigh, uint32_t luidLow,
 
     UINT                  resetToken = 0;
     IMFDXGIDeviceManager* mgr        = nullptr;
-    hr                               = pfnCreateMgr(&resetToken, &mgr);
+    hr                               = api.createMgr(&resetToken, &mgr);
     if (FAILED(hr) || ! mgr) {
         dev->Release();
         return false;
@@ -149,6 +173,12 @@ bool TryCreateDxgiDeviceManagerForLuid(int32_t luidHigh, uint32_t luidLow,
     *outDevice  = dev;
     *outManager = mgr;
     return true;
+}
+
+bool IsDeviceLostOrHwError(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DEVICE_HUNG || hr == static_cast<HRESULT>(0xC00D3704L) /* MF_E_HW_MFT_FAILED_START_STREAMING */ ||
+           hr == static_cast<HRESULT>(0xC00D36B4L) /* MF_E_UNSUPPORTED_D3D_TYPE */;
 }
 
 } // namespace
@@ -169,12 +199,23 @@ void VideoPlayerWin32::SetGpuAdapterLuid(bool enabled, int32_t highPart, uint32_
 
 bool VideoPlayerWin32::Open(const std::string& videoPathUtf8, uint32_t outWidth, uint32_t outHeight,
                             std::string& outError) {
+    m_forceSoftware   = false;
+    m_recoverAttempts = 0;
+    return OpenInternal(videoPathUtf8, outWidth, outHeight, false, outError);
+}
+
+bool VideoPlayerWin32::OpenInternal(const std::string& videoPathUtf8, uint32_t outWidth,
+                                    uint32_t outHeight, bool forceSoftware,
+                                    std::string& outError) {
     Close();
 
     if (videoPathUtf8.empty() || outWidth == 0 || outHeight == 0) {
         outError = "Invalid video arguments";
         return false;
     }
+    m_videoPathUtf8 = videoPathUtf8;
+    m_forceSoftware = forceSoftware;
+    m_usedHardware  = false;
 
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (SUCCEEDED(hr)) {
@@ -277,8 +318,9 @@ bool VideoPlayerWin32::Open(const std::string& videoPathUtf8, uint32_t outWidth,
     };
 
     bool usedD3d = false;
-    if (m_useAdapterLuid) {
-        if (TryCreateDxgiDeviceManagerForLuid(m_adapterLuidHigh, m_adapterLuidLow, &m_d3dDevice, &m_dxgiManager)) {
+    if (! forceSoftware) {
+        if (TryCreateDxgiDeviceManager(m_useAdapterLuid, m_adapterLuidHigh, m_adapterLuidLow,
+                                       &m_d3dDevice, &m_dxgiManager)) {
             hr = tryCreateReader(true);
             if (SUCCEEDED(hr)) {
                 usedD3d = true;
@@ -294,6 +336,7 @@ bool VideoPlayerWin32::Open(const std::string& videoPathUtf8, uint32_t outWidth,
             }
         }
     }
+    m_usedHardware = usedD3d;
 
     if (! usedD3d) {
         hr = tryCreateReader(false);
@@ -346,26 +389,35 @@ bool VideoPlayerWin32::Open(const std::string& videoPathUtf8, uint32_t outWidth,
         return false;
     }
 
-    m_srcWidth        = w;
-    m_srcHeight       = h;
-    m_outWidth        = outWidth;
-    m_outHeight       = outHeight;
-    m_accumSec        = 0.0;
-    m_hasDecodedFirst = false;
+    m_srcWidth           = w;
+    m_srcHeight          = h;
+    m_outWidth           = outWidth;
+    m_outHeight          = outHeight;
+    m_accumSec           = 0.0;
+    m_lastTimestamp100ns = -1;
+    m_hasDecodedFirst    = false;
     m_outBgra.resize(static_cast<std::size_t>(m_outWidth) * m_outHeight * 4u);
     return true;
+}
+
+bool VideoPlayerWin32::TryRecoverFromError(bool downgradeToSoftware) {
+    if (m_videoPathUtf8.empty() || m_outWidth == 0 || m_outHeight == 0) return false;
+    if (m_recoverAttempts >= 3) return false;
+    ++m_recoverAttempts;
+
+    const std::string savedPath = m_videoPathUtf8;
+    const uint32_t    savedW    = m_outWidth;
+    const uint32_t    savedH    = m_outHeight;
+    const bool        useSw     = downgradeToSoftware || m_forceSoftware || (m_recoverAttempts >= 2);
+    std::string       ignoredErr;
+    return OpenInternal(savedPath, savedW, savedH, useSw, ignoredErr);
 }
 
 void VideoPlayerWin32::SetFitMode(int fitMode) {
     int clamped = (fitMode == 1 || fitMode == 2) ? fitMode : 0;
     if (m_fitMode == clamped) return;
-    m_fitMode = clamped;
-    if (m_reader && ! m_lastSrcBgra.empty() && m_lastSrcW > 0 && m_lastSrcH > 0) {
-        BlitToOutput(m_lastSrcBgra.data(), m_lastSrcW, m_lastSrcH, m_lastSrcStride);
-        if (m_consumer) {
-            m_consumer(m_outBgra.data(), m_outWidth, m_outHeight, m_outWidth * 4u);
-        }
-    }
+    m_fitMode    = clamped;
+    m_lutFitMode = -1;
 }
 
 bool VideoPlayerWin32::Resize(uint32_t outWidth, uint32_t outHeight) {
@@ -373,14 +425,8 @@ bool VideoPlayerWin32::Resize(uint32_t outWidth, uint32_t outHeight) {
     m_outWidth  = outWidth;
     m_outHeight = outHeight;
     m_outBgra.resize(static_cast<std::size_t>(m_outWidth) * m_outHeight * 4u);
-
-    // Re-scale last decoded frame immediately so resize produces crisp pixels right away.
-    if (! m_lastSrcBgra.empty() && m_lastSrcW > 0 && m_lastSrcH > 0) {
-        BlitToOutput(m_lastSrcBgra.data(), m_lastSrcW, m_lastSrcH, m_lastSrcStride);
-        if (m_consumer) {
-            m_consumer(m_outBgra.data(), m_outWidth, m_outHeight, m_outWidth * 4u);
-        }
-    }
+    m_lutOutW = 0;
+    m_lutOutH = 0;
     return true;
 }
 
@@ -419,7 +465,7 @@ bool VideoPlayerWin32::RenderFrame(double deltaSec) {
 bool VideoPlayerWin32::DecodeNextFrame(bool convertAndPublish) {
     if (! m_reader) return false;
 
-    for (int tries = 0; tries < 6; ++tries) {
+    for (int tries = 0; tries < 16; ++tries) {
         DWORD      streamIndex = 0;
         DWORD      flags       = 0;
         LONGLONG   timestamp   = 0;
@@ -432,8 +478,12 @@ bool VideoPlayerWin32::DecodeNextFrame(bool convertAndPublish) {
             &flags,
             &timestamp,
             &sample);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR) != 0) {
             if (sample) sample->Release();
+            const bool downgrade = m_usedHardware && (IsDeviceLostOrHwError(hr) || (flags & MF_SOURCE_READERF_ERROR) != 0);
+            if (TryRecoverFromError(downgrade)) {
+                continue;
+            }
             return false;
         }
 
@@ -459,18 +509,39 @@ bool VideoPlayerWin32::DecodeNextFrame(bool convertAndPublish) {
 
         if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
             if (sample) sample->Release();
-            // Seamless loop back to start of video
+            // Flush decoder pipeline before seeking back to 0 for seamless looping.
+            m_reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM));
+            m_lastTimestamp100ns = -1;
             PROPVARIANT var;
             PropVariantInit(&var);
             var.vt            = VT_I8;
             var.hVal.QuadPart = 0;
             HRESULT seekHr    = m_reader->SetCurrentPosition(GUID_NULL, var);
             PropVariantClear(&var);
-            if (FAILED(seekHr)) return false;
+            if (FAILED(seekHr)) {
+                if (TryRecoverFromError(false)) continue;
+                return false;
+            }
             continue;
         }
 
         if (! sample) continue;
+
+        // Prefer sample timestamp / duration for accurate VFR/metadata-less pacing.
+        LONGLONG sampleDur100ns = 0;
+        if (SUCCEEDED(sample->GetSampleDuration(&sampleDur100ns)) && sampleDur100ns > 0) {
+            double durSec = static_cast<double>(sampleDur100ns) * 1e-7;
+            if (durSec >= (1.0 / 120.0) && durSec <= 1.0) {
+                m_videoFrameDurationSec = durSec;
+            }
+        } else if (m_lastTimestamp100ns >= 0 && timestamp > m_lastTimestamp100ns) {
+            double deltaTs = static_cast<double>(timestamp - m_lastTimestamp100ns) * 1e-7;
+            if (deltaTs >= (1.0 / 120.0) && deltaTs <= 0.5) {
+                m_videoFrameDurationSec = deltaTs;
+            }
+        }
+        m_lastTimestamp100ns = timestamp;
+        m_recoverAttempts    = 0;
 
         if (! convertAndPublish) {
             sample->Release();
@@ -489,20 +560,6 @@ bool VideoPlayerWin32::DecodeNextFrame(bool convertAndPublish) {
             const std::size_t absStride = static_cast<std::size_t>(std::abs(m_srcStride));
             const std::size_t needed    = absStride * m_srcHeight;
             if (curLen >= needed && m_srcWidth > 0 && m_srcHeight > 0) {
-                // Only cache last raw source frame for immediate resize repaint when <= 720p;
-                // avoids copying 33 MB/frame on 4K fallback paths.
-                if (! m_outputRgba &&
-                    static_cast<uint64_t>(m_srcWidth) * static_cast<uint64_t>(m_srcHeight) <=
-                        1280ULL * 720ULL) {
-                    m_lastSrcW      = m_srcWidth;
-                    m_lastSrcH      = m_srcHeight;
-                    m_lastSrcStride = m_srcStride;
-                    m_lastSrcBgra.assign(data, data + needed);
-                } else if (! m_lastSrcBgra.empty()) {
-                    m_lastSrcBgra.clear();
-                    m_lastSrcW = 0;
-                    m_lastSrcH = 0;
-                }
                 BlitToOutput(data, m_srcWidth, m_srcHeight, m_srcStride);
                 if (m_consumer) {
                     m_consumer(m_outBgra.data(), m_outWidth, m_outHeight, m_outWidth * 4u);
@@ -523,6 +580,29 @@ void VideoPlayerWin32::BlitToOutput(const uint8_t* srcBgra, uint32_t srcW, uint3
     if (m_outWidth == 0 || m_outHeight == 0 || srcW == 0 || srcH == 0) return;
     const bool        bottomUp  = (srcStride < 0);
     const std::size_t absStride = static_cast<std::size_t>(std::abs(srcStride));
+
+    // Fast 1:1 path when source matches output dimensions (no scaling/cropping needed).
+    if (srcW == m_outWidth && srcH == m_outHeight) {
+        for (uint32_t y = 0; y < m_outHeight; ++y) {
+            const uint32_t rowIdx = bottomUp ? (srcH - 1 - y) : y;
+            const auto*    src32  = reinterpret_cast<const uint32_t*>(
+                srcBgra + static_cast<std::size_t>(rowIdx) * absStride);
+            auto* dst32 = reinterpret_cast<uint32_t*>(
+                m_outBgra.data() + static_cast<std::size_t>(y) * m_outWidth * 4u);
+            if (! m_outputRgba) {
+                for (uint32_t x = 0; x < m_outWidth; ++x) {
+                    dst32[x] = src32[x] | 0xFF000000u;
+                }
+            } else {
+                for (uint32_t x = 0; x < m_outWidth; ++x) {
+                    const uint32_t p = src32[x];
+                    dst32[x] = (p & 0x0000FF00u) | ((p & 0x00FF0000u) >> 16) |
+                               ((p & 0x000000FFu) << 16) | 0xFF000000u;
+                }
+            }
+        }
+        return;
+    }
 
     if (m_lutSrcW != srcW || m_lutSrcH != srcH || m_lutOutW != m_outWidth ||
         m_lutOutH != m_outHeight || m_lutFitMode != m_fitMode) {
@@ -658,13 +738,14 @@ void VideoPlayerWin32::Close() {
         CoUninitialize();
         m_comInited = false;
     }
-    m_srcWidth        = 0;
-    m_srcHeight       = 0;
-    m_srcStride       = 0;
-    m_hasDecodedFirst = false;
-    m_accumSec        = 0.0;
+    m_srcWidth           = 0;
+    m_srcHeight          = 0;
+    m_srcStride          = 0;
+    m_hasDecodedFirst    = false;
+    m_accumSec           = 0.0;
+    m_lastTimestamp100ns = -1;
+    m_usedHardware       = false;
     m_outBgra.clear();
-    m_lastSrcBgra.clear();
     m_lutSrcW    = 0;
     m_lutSrcH    = 0;
     m_lutOutW    = 0;

@@ -2,9 +2,11 @@
 #include "AudioSpectrumWin32.hpp"
 #include "DiagLog.hpp"
 #include "SceneScriptEngine.hpp"
+#include "ShmWriter.hpp"
 #include "TextLayerRenderer.hpp"
 #include "VideoPlayerWin32.hpp"
 #include "WebWallpaperWin32.hpp"
+#include "win_compat.h"
 
 #include "Audio/SoundManager.h"
 #include "Fs/CBinaryStream.h"
@@ -33,6 +35,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <unordered_map>
 
@@ -316,8 +319,60 @@ RendererEngine::~RendererEngine() { Shutdown(); }
 
 void RendererEngine::HandleVulkanFrame(const uint8_t* bgra, uint32_t width, uint32_t height,
                                        uint32_t stride) {
+    if (! bgra) return;
+    const bool hasText = (m_text && m_text->HasVisibleLayers() && m_scene);
+
+    auto compositeText = [&](uint8_t* dstBgra, uint32_t dstStride) {
+        double camW = static_cast<double>(m_scene->ortho[0]);
+        double camH = static_cast<double>(m_scene->ortho[1]);
+        auto   itC  = m_scene->cameras.find("global");
+        if (itC != m_scene->cameras.end() && itC->second) {
+            camW = itC->second->Width();
+            camH = itC->second->Height();
+        }
+        double renderScale = 1.0;
+        if (m_logicalWidth > 0 && m_logicalHeight > 0 &&
+            (width != m_logicalWidth || height != m_logicalHeight)) {
+            double sx   = static_cast<double>(width) / static_cast<double>(m_logicalWidth);
+            double sy   = static_cast<double>(height) / static_cast<double>(m_logicalHeight);
+            renderScale = std::clamp(std::min(sx, sy), 0.25, 1.0);
+        }
+        m_text->CompositeOntoBgra(dstBgra,
+                                  width,
+                                  height,
+                                  dstStride,
+                                  static_cast<double>(m_scene->ortho[0]),
+                                  static_cast<double>(m_scene->ortho[1]),
+                                  camW,
+                                  camH,
+                                  renderScale);
+    };
+
+    // Fast path: write directly into SHM back slot and composite text in-place (zero extra frame copy).
+    if (m_shm != nullptr && m_shm->IsOpen()) {
+        uint8_t* dst       = nullptr;
+        uint32_t dstStride = 0;
+        if (m_shm->AcquireBackSlot(width, height, dst, dstStride)) {
+            const std::size_t slotBytes = static_cast<std::size_t>(dstStride) * height;
+            if (stride == dstStride) {
+                std::memcpy(dst, bgra, slotBytes);
+            } else {
+                for (uint32_t y = 0; y < height; ++y) {
+                    std::memcpy(dst + static_cast<std::size_t>(y) * dstStride,
+                                bgra + static_cast<std::size_t>(y) * stride,
+                                dstStride);
+                }
+            }
+            if (hasText) {
+                compositeText(dst, dstStride);
+            }
+            m_shm->CommitBackSlot();
+            return;
+        }
+    }
+
     if (! m_frameConsumer) return;
-    if (m_text && m_text->HasVisibleLayers() && m_scene) {
+    if (hasText) {
         const uint32_t tightStride = width * 4;
         m_compositeBgra.resize(static_cast<std::size_t>(tightStride) * height);
         if (stride == tightStride) {
@@ -329,26 +384,14 @@ void RendererEngine::HandleVulkanFrame(const uint8_t* bgra, uint32_t width, uint
                             tightStride);
             }
         }
-        double camW = static_cast<double>(m_scene->ortho[0]);
-        double camH = static_cast<double>(m_scene->ortho[1]);
-        auto   itC  = m_scene->cameras.find("global");
-        if (itC != m_scene->cameras.end() && itC->second) {
-            camW = itC->second->Width();
-            camH = itC->second->Height();
-        }
-        m_text->CompositeOntoBgra(m_compositeBgra.data(),
-                                  width,
-                                  height,
-                                  tightStride,
-                                  static_cast<double>(m_scene->ortho[0]),
-                                  static_cast<double>(m_scene->ortho[1]),
-                                  camW,
-                                  camH);
+        compositeText(m_compositeBgra.data(), tightStride);
         m_frameConsumer(m_compositeBgra.data(), width, height, tightStride);
     } else {
         m_frameConsumer(bgra, width, height, stride);
     }
 }
+
+void RendererEngine::SetShmWriter(ShmWriter* shm) { m_shm = shm; }
 
 void RendererEngine::SetFrameConsumer(FrameConsumer consumer) {
     m_frameConsumer = std::move(consumer);
@@ -407,6 +450,14 @@ bool RendererEngine::InitVulkanIfNeeded(uint32_t width, uint32_t height, std::st
     if (m_render->inited()) {
         bool gpuChanged = hasChosenGpu && (! m_hasActiveVulkanUuid || m_activeVulkanUuid != chosenGpu.uuid);
         if (! gpuChanged) {
+            if (hasChosenGpu) {
+                m_activeGpuName = chosenGpu.name;
+                if (chosenGpu.luidValid) {
+                    m_hasActiveLuid  = true;
+                    m_activeLuidHigh = chosenGpu.luidHigh;
+                    m_activeLuidLow  = chosenGpu.luidLow;
+                }
+            }
             if (m_width != width || m_height != height) {
                 if (! m_render->resizeOffscreen(width, height)) {
                     outError = "Vulkan offscreen resize failed";
@@ -434,7 +485,7 @@ bool RendererEngine::InitVulkanIfNeeded(uint32_t width, uint32_t height, std::st
     info.offscreen_tiling   = wallpaper::TexTiling::OPTIMAL;
     info.width              = static_cast<uint16_t>(std::clamp<uint32_t>(width, 64, 4096));
     info.height             = static_cast<uint16_t>(std::clamp<uint32_t>(height, 64, 4096));
-    if (hasChosenGpu) {
+    if (hasChosenGpu && ! chosenGpu.uuidHex.empty()) {
         info.uuid = std::span<const std::uint8_t>(chosenGpu.uuid.data(), chosenGpu.uuid.size());
     }
 
@@ -497,23 +548,27 @@ void RendererEngine::SetTargetFps(uint32_t fps) {
     if (m_web) m_web->SetTargetFps(m_targetFps);
 }
 
-bool RendererEngine::RebuildSceneFromCachedSource(std::string& outError) {
+bool RendererEngine::RebuildSceneFromCachedSource(std::string& outError,
+                                                  std::unique_ptr<wallpaper::fs::VFS> existingVfs) {
     if (m_rawSceneSrc.empty()) {
         outError = "No cached scene source available";
         return false;
     }
 
-    auto pVfs = std::make_unique<wallpaper::fs::VFS>();
-    if (! pVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(m_lastReq.assets), "assets")) {
-        outError = "Failed to mount Wallpaper Engine assets directory";
-        return false;
-    }
-    if (! m_pkgPathUtf8.empty()) {
-        if (! pVfs->Mount("/assets", wallpaper::fs::WPPkgFs::CreatePkgFs(m_pkgPathUtf8), "pkg")) {
-            LOG_ERROR("Failed to mount pkg file: %s", m_pkgPathUtf8.c_str());
+    std::unique_ptr<wallpaper::fs::VFS> pVfs = std::move(existingVfs);
+    if (! pVfs) {
+        pVfs = std::make_unique<wallpaper::fs::VFS>();
+        if (! pVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(m_lastReq.assets), "assets")) {
+            outError = "Failed to mount Wallpaper Engine assets directory";
+            return false;
         }
+        if (! m_pkgPathUtf8.empty()) {
+            if (! pVfs->Mount("/assets", wallpaper::fs::WPPkgFs::CreatePkgFs(m_pkgPathUtf8), "pkg")) {
+                LOG_ERROR("Failed to mount pkg file: %s", m_pkgPathUtf8.c_str());
+            }
+        }
+        pVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(m_lastReq.dir), "dir");
     }
-    pVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(m_lastReq.dir), "dir");
 
     ClearSceneVideoTextures();
     if (m_scripts) m_scripts->Reset();
@@ -528,7 +583,12 @@ bool RendererEngine::RebuildSceneFromCachedSource(std::string& outError) {
     wchar_t tempBuf[MAX_PATH] = {};
     GetTempPathW(MAX_PATH, tempBuf);
     const DWORD selfPid = GetCurrentProcessId();
-    CleanupStaleTempVideoTexFiles(tempBuf, selfPid);
+    static std::once_flag s_cleanupOnce;
+    std::call_once(s_cleanupOnce, [&]() { CleanupStaleTempVideoTexFiles(tempBuf, selfPid); });
+
+    struct VideoTexCbGuard {
+        ~VideoTexCbGuard() { wallpaper::WPTexImageParser::SetVideoTexDecodeCallback({}); }
+    } videoTexCbGuard;
 
     wallpaper::WPTexImageParser::SetVideoTexDecodeCallback(
         [this, tempRoot = std::wstring(tempBuf), selfPid](
@@ -733,6 +793,10 @@ bool RendererEngine::Load(const LoadRequest& req, std::string& outError, std::st
         }
 
         m_lastReq       = req;
+        const uint32_t reqLogW = req.logicalWidth > 0 ? req.logicalWidth : req.width;
+        const uint32_t reqLogH = req.logicalHeight > 0 ? req.logicalHeight : req.height;
+        m_logicalWidth  = reqLogW;
+        m_logicalHeight = reqLogH;
         m_userPropsJson = mergedProps.dump();
         m_fitMode       = ParseFitModeInt(req.fitMode);
         m_targetFps     = std::clamp<uint32_t>(req.fps, 1u, 60u);
@@ -829,7 +893,7 @@ bool RendererEngine::Load(const LoadRequest& req, std::string& outError, std::st
             m_web->SetFitMode(m_fitMode);
             m_web->SetTargetFps(m_targetFps);
             m_web->SetGpuAdapterLuid(hasPreferredDxgi, dxgiLuidHigh, dxgiLuidLow);
-            if (! m_web->Open(req.dir, webEntry, req.width, req.height, m_userPropsJson, outError, outCode)) {
+            if (! m_web->Open(req.dir, webEntry, req.width, req.height, m_userPropsJson, outError, outCode, reqLogW, reqLogH)) {
                 return false;
             }
             if (! m_lastSensorsJson.empty()) {
@@ -889,35 +953,35 @@ bool RendererEngine::Load(const LoadRequest& req, std::string& outError, std::st
         }
         m_pkgPathUtf8 = std::filesystem::exists(pkgFs) ? wallpaper::fs::FsPathToUtf8(pkgFs) : "";
 
-        // Probe VFS to read raw scene.json once and cache it for live `props` updates.
-        {
-            auto probeVfs = std::make_unique<wallpaper::fs::VFS>();
-            if (! probeVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(req.assets), "assets")) {
-                outError = "Failed to mount Wallpaper Engine assets directory";
-                return false;
+        // Mount VFS once to read raw scene.json and reuse it directly in RebuildSceneFromCachedSource.
+        auto probeVfs = std::make_unique<wallpaper::fs::VFS>();
+        if (! probeVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(req.assets), "assets")) {
+            outError = "Failed to mount Wallpaper Engine assets directory";
+            return false;
+        }
+        if (! m_pkgPathUtf8.empty()) {
+            if (! probeVfs->Mount("/assets", wallpaper::fs::WPPkgFs::CreatePkgFs(m_pkgPathUtf8), "pkg")) {
+                LOG_ERROR("Failed to mount pkg file: %s", m_pkgPathUtf8.c_str());
             }
-            if (! m_pkgPathUtf8.empty()) {
-                probeVfs->Mount("/assets", wallpaper::fs::WPPkgFs::CreatePkgFs(m_pkgPathUtf8), "pkg");
-            }
-            probeVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(req.dir), "dir");
+        }
+        probeVfs->Mount("/assets", wallpaper::fs::CreatePhysicalFs(req.dir), "dir");
 
-            std::string entryName = wallpaper::fs::FsPathToUtf8(entryFs.filename());
-            std::string scenePath = "/assets/" + entryName;
-            if (! probeVfs->Contains(scenePath)) scenePath = "/assets/scene.json";
+        std::string entryName = wallpaper::fs::FsPathToUtf8(entryFs.filename());
+        std::string scenePath = "/assets/" + entryName;
+        if (! probeVfs->Contains(scenePath)) scenePath = "/assets/scene.json";
 
-            m_rawSceneSrc.clear();
-            if (probeVfs->Contains(scenePath)) {
-                auto f = probeVfs->Open(scenePath);
-                if (f) m_rawSceneSrc = f->ReadAllStr();
-            }
-            if (m_rawSceneSrc.empty()) {
-                outError = "scene.json not found in wallpaper package or directory";
-                return false;
-            }
+        m_rawSceneSrc.clear();
+        if (probeVfs->Contains(scenePath)) {
+            auto f = probeVfs->Open(scenePath);
+            if (f) m_rawSceneSrc = f->ReadAllStr();
+        }
+        if (m_rawSceneSrc.empty()) {
+            outError = "scene.json not found in wallpaper package or directory";
+            return false;
         }
 
         m_sceneId = wallpaper::fs::FsPathToUtf8(dirPath.filename());
-        if (! RebuildSceneFromCachedSource(outError)) {
+        if (! RebuildSceneFromCachedSource(outError, std::move(probeVfs))) {
             return false;
         }
 
@@ -938,19 +1002,25 @@ bool RendererEngine::Load(const LoadRequest& req, std::string& outError, std::st
     }
 }
 
-bool RendererEngine::Resize(uint32_t width, uint32_t height, std::string& outError) {
+bool RendererEngine::Resize(uint32_t width, uint32_t height, std::string& outError,
+                            uint32_t logicalWidth, uint32_t logicalHeight) {
+    const uint32_t logW = logicalWidth > 0 ? logicalWidth : width;
+    const uint32_t logH = logicalHeight > 0 ? logicalHeight : height;
+
     if (m_isWeb) {
         if (! m_web || ! m_web->IsOpen()) {
             outError = "Web wallpaper renderer not initialized";
             return false;
         }
-        if (width == m_width && height == m_height) return true;
-        if (! m_web->Resize(width, height)) {
+        if (width == m_width && height == m_height && logW == m_logicalWidth && logH == m_logicalHeight) return true;
+        if (! m_web->Resize(width, height, logW, logH)) {
             outError = "Web wallpaper resize failed";
             return false;
         }
-        m_width  = width;
-        m_height = height;
+        m_width         = width;
+        m_height        = height;
+        m_logicalWidth  = logW;
+        m_logicalHeight = logH;
         return true;
     }
 
@@ -959,6 +1029,8 @@ bool RendererEngine::Resize(uint32_t width, uint32_t height, std::string& outErr
             outError = "Video renderer not initialized";
             return false;
         }
+        m_logicalWidth  = logW;
+        m_logicalHeight = logH;
         if (width == m_width && height == m_height) return true;
         if (! m_video->Resize(width, height)) {
             outError = "Video resize failed";
@@ -973,6 +1045,8 @@ bool RendererEngine::Resize(uint32_t width, uint32_t height, std::string& outErr
         outError = "Renderer not initialized";
         return false;
     }
+    m_logicalWidth  = logW;
+    m_logicalHeight = logH;
     if (width == m_width && height == m_height) {
         return true;
     }

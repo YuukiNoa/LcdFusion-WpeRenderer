@@ -44,6 +44,9 @@ public:
     uint32_t Height() const { return m_outHeight; }
 
 private:
+    bool OpenInternal(const std::string& videoPathUtf8, uint32_t outWidth, uint32_t outHeight,
+                      bool forceSoftware, std::string& outError);
+    bool TryRecoverFromError(bool downgradeToSoftware);
     bool DecodeNextFrame(bool convertAndPublish);
     void BlitToOutput(const uint8_t* srcBgra, uint32_t srcW, uint32_t srcH, int32_t srcStride);
 
@@ -53,9 +56,13 @@ private:
     IMFDXGIDeviceManager* m_dxgiManager { nullptr };
     ID3D11Device*         m_d3dDevice { nullptr };
 
-    bool     m_useAdapterLuid { false };
-    int32_t  m_adapterLuidHigh { 0 };
-    uint32_t m_adapterLuidLow { 0 };
+    bool        m_useAdapterLuid { false };
+    int32_t     m_adapterLuidHigh { 0 };
+    uint32_t    m_adapterLuidLow { 0 };
+    bool        m_usedHardware { false };
+    bool        m_forceSoftware { false };
+    int         m_recoverAttempts { 0 };
+    std::string m_videoPathUtf8;
 
     int      m_fitMode { 0 };
     bool     m_outputRgba { false };
@@ -63,16 +70,13 @@ private:
     uint32_t m_srcHeight { 0 };
     int32_t  m_srcStride { 0 };
     double   m_videoFrameDurationSec { 1.0 / 30.0 };
+    int64_t  m_lastTimestamp100ns { -1 };
     double   m_accumSec { 0.0 };
     bool     m_hasDecodedFirst { false };
 
-    uint32_t              m_outWidth { 0 };
-    uint32_t              m_outHeight { 0 };
-    std::vector<uint8_t>  m_outBgra;
-    std::vector<uint8_t>  m_lastSrcBgra;
-    uint32_t              m_lastSrcW { 0 };
-    uint32_t              m_lastSrcH { 0 };
-    int32_t               m_lastSrcStride { 0 };
+    uint32_t             m_outWidth { 0 };
+    uint32_t             m_outHeight { 0 };
+    std::vector<uint8_t> m_outBgra;
 
     // Cached bilinear X lookup table & layout geometry (rebuilt only on size/fit change)
     uint32_t              m_lutSrcW { 0 };

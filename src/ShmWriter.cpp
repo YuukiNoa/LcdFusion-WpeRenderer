@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <utility>
 
 namespace lcdfusion_wpe
 {
@@ -53,25 +54,27 @@ bool ShmWriter::Open(const std::string& shmNameUtf8, uint32_t width, uint32_t he
         return false;
     }
 
-    m_mapping    = hMap;
-    m_view       = static_cast<uint8_t*>(view);
-    m_totalBytes = totalBytes;
-    m_width      = width;
-    m_height     = height;
-    m_stride     = static_cast<uint32_t>(stride);
-    m_activeSlot = 0;
-    m_frameSeq   = 0;
+    m_mapping        = hMap;
+    m_view           = static_cast<uint8_t*>(view);
+    m_totalBytes     = totalBytes;
+    m_width          = width;
+    m_height         = height;
+    m_stride         = static_cast<uint32_t>(stride);
+    m_activeSlot     = 0;
+    m_pendingSlot    = 0;
+    m_hasPendingSlot = false;
+    m_frameSeq       = 0;
 
-    auto* hdr        = reinterpret_cast<ShmHeader*>(m_view);
-    hdr->magic       = kShmMagic;
-    hdr->version     = kShmVersion;
-    hdr->width       = m_width;
-    hdr->height      = m_height;
-    hdr->stride      = m_stride;
-    hdr->activeSlot  = 0;
-    hdr->frameSeq    = 0;
-    hdr->state       = kShmStateRunning;
-    std::atomic_thread_fence(std::memory_order_release);
+    auto* hdr = reinterpret_cast<ShmHeader*>(m_view);
+    std::atomic_ref<uint32_t>(hdr->version).store(kShmVersion, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(hdr->width).store(m_width, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(hdr->height).store(m_height, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(hdr->stride).store(m_stride, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(hdr->activeSlot).store(0u, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(hdr->frameSeq).store(0u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(hdr->state).store(kShmStateInit, std::memory_order_relaxed);
+    // Publish magic last with release semantics so polling readers observe initialized metadata.
+    std::atomic_ref<uint32_t>(hdr->magic).store(kShmMagic, std::memory_order_release);
     return true;
 }
 
@@ -84,50 +87,84 @@ void ShmWriter::Close() {
         CloseHandle(static_cast<HANDLE>(m_mapping));
         m_mapping = nullptr;
     }
-    m_totalBytes = 0;
-    m_width      = 0;
-    m_height     = 0;
-    m_stride     = 0;
-    m_activeSlot = 0;
-    m_frameSeq   = 0;
+    m_totalBytes     = 0;
+    m_width          = 0;
+    m_height         = 0;
+    m_stride         = 0;
+    m_activeSlot     = 0;
+    m_pendingSlot    = 0;
+    m_hasPendingSlot = false;
+    m_frameSeq       = 0;
+}
+
+void ShmWriter::Swap(ShmWriter& other) noexcept {
+    std::swap(m_mapping, other.m_mapping);
+    std::swap(m_view, other.m_view);
+    std::swap(m_totalBytes, other.m_totalBytes);
+    std::swap(m_width, other.m_width);
+    std::swap(m_height, other.m_height);
+    std::swap(m_stride, other.m_stride);
+    std::swap(m_activeSlot, other.m_activeSlot);
+    std::swap(m_pendingSlot, other.m_pendingSlot);
+    std::swap(m_hasPendingSlot, other.m_hasPendingSlot);
+    std::swap(m_frameSeq, other.m_frameSeq);
 }
 
 void ShmWriter::SetState(uint32_t state) {
     if (m_view == nullptr) return;
     auto* hdr = reinterpret_cast<ShmHeader*>(m_view);
-    std::atomic_thread_fence(std::memory_order_release);
-    hdr->state = state;
-    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_ref<uint32_t>(hdr->state).store(state, std::memory_order_release);
+}
+
+bool ShmWriter::AcquireBackSlot(uint32_t width, uint32_t height, uint8_t*& outDst,
+                                uint32_t& outStride) {
+    outDst    = nullptr;
+    outStride = 0;
+    if (m_view == nullptr || width != m_width || height != m_height) return false;
+
+    const uint32_t    nextSlot  = 1u - (m_activeSlot & 1u);
+    const std::size_t slotBytes = static_cast<std::size_t>(m_stride) * m_height;
+    outDst           = m_view + sizeof(ShmHeader) + static_cast<std::size_t>(nextSlot) * slotBytes;
+    outStride        = m_stride;
+    m_pendingSlot    = nextSlot;
+    m_hasPendingSlot = true;
+    return true;
+}
+
+bool ShmWriter::CommitBackSlot() {
+    if (m_view == nullptr || ! m_hasPendingSlot) return false;
+
+    const uint32_t nextSlot = m_pendingSlot;
+    m_hasPendingSlot        = false;
+    m_activeSlot            = nextSlot;
+    ++m_frameSeq;
+
+    auto* hdr = reinterpret_cast<ShmHeader*>(m_view);
+    // Publish activeSlot with release semantics (back slot pixels are already complete),
+    // then publish frameSeq with release semantics so the reader's seqlock observes the new frame.
+    std::atomic_ref<uint32_t>(hdr->activeSlot).store(nextSlot, std::memory_order_release);
+    std::atomic_ref<uint64_t>(hdr->frameSeq).store(m_frameSeq, std::memory_order_release);
+    return true;
 }
 
 bool ShmWriter::PublishFrame(const uint8_t* bgraPixels, uint32_t width, uint32_t height,
                              uint32_t srcStride) {
-    if (m_view == nullptr || bgraPixels == nullptr) return false;
-    if (width != m_width || height != m_height) return false;
+    if (bgraPixels == nullptr) return false;
+    uint8_t* dst       = nullptr;
+    uint32_t dstStride = 0;
+    if (! AcquireBackSlot(width, height, dst, dstStride)) return false;
 
-    const uint32_t    nextSlot  = 1u - (m_activeSlot & 1u);
-    const std::size_t slotBytes = static_cast<std::size_t>(m_stride) * m_height;
-    uint8_t*          dst       = m_view + sizeof(ShmHeader) + static_cast<std::size_t>(nextSlot) * slotBytes;
-
-    if (srcStride == m_stride) {
+    const std::size_t slotBytes = static_cast<std::size_t>(dstStride) * m_height;
+    if (srcStride == dstStride) {
         std::memcpy(dst, bgraPixels, slotBytes);
     } else {
         for (uint32_t y = 0; y < m_height; ++y) {
-            std::memcpy(dst + static_cast<std::size_t>(y) * m_stride,
+            std::memcpy(dst + static_cast<std::size_t>(y) * dstStride,
                         bgraPixels + static_cast<std::size_t>(y) * srcStride,
-                        m_stride);
+                        dstStride);
         }
     }
-
-    auto* hdr = reinterpret_cast<ShmHeader*>(m_view);
-    std::atomic_thread_fence(std::memory_order_release);
-    m_activeSlot    = nextSlot;
-    hdr->activeSlot = nextSlot;
-    std::atomic_thread_fence(std::memory_order_release);
-    ++m_frameSeq;
-    hdr->frameSeq = m_frameSeq;
-    std::atomic_thread_fence(std::memory_order_release);
-    return true;
+    return CommitBackSlot();
 }
 
 } // namespace lcdfusion_wpe

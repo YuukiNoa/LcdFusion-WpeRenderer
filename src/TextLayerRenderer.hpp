@@ -59,7 +59,8 @@ public:
     TextLayerState* FindByName(const std::string& name);
 
     void CompositeOntoBgra(uint8_t* bgra, uint32_t outW, uint32_t outH, uint32_t stride,
-                           double orthoW, double orthoH, double camW, double camH);
+                           double orthoW, double orthoH, double camW, double camH,
+                           double renderScale = 1.0);
 
 private:
     struct Impl;

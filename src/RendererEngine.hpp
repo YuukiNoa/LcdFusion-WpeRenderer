@@ -17,6 +17,10 @@ namespace audio
 {
 class SoundManager;
 }
+namespace fs
+{
+class VFS;
+}
 namespace rg
 {
 class RenderGraph;
@@ -35,6 +39,7 @@ class WebWallpaperWin32;
 class WasapiAudioAnalyzer;
 class TextLayerRenderer;
 class SceneScriptEngine;
+class ShmWriter;
 
 struct LoadRequest {
     std::string   dir;
@@ -45,6 +50,8 @@ struct LoadRequest {
     GpuPreference gpu {};
     uint32_t      width { 480 };
     uint32_t      height { 480 };
+    uint32_t      logicalWidth { 0 };
+    uint32_t      logicalHeight { 0 };
     uint32_t      fps { 30 };
 };
 
@@ -60,9 +67,11 @@ public:
     RendererEngine& operator=(const RendererEngine&) = delete;
 
     void SetFrameConsumer(FrameConsumer consumer);
+    void SetShmWriter(ShmWriter* shm);
 
     bool Load(const LoadRequest& req, std::string& outError, std::string& outCode);
-    bool Resize(uint32_t width, uint32_t height, std::string& outError);
+    bool Resize(uint32_t width, uint32_t height, std::string& outError,
+                uint32_t logicalWidth = 0, uint32_t logicalHeight = 0);
     void SetFitMode(const std::string& fitMode);
     void SetTargetFps(uint32_t fps);
     bool SetProperties(const std::string& propsJson, std::string& outError);
@@ -86,6 +95,8 @@ public:
     std::string ActiveGpuName() const { return m_activeGpuName; }
     uint32_t    Width() const { return m_width; }
     uint32_t    Height() const { return m_height; }
+    uint32_t    LogicalWidth() const { return m_logicalWidth; }
+    uint32_t    LogicalHeight() const { return m_logicalHeight; }
 
 private:
     struct SceneVideoTexture {
@@ -99,7 +110,8 @@ private:
     };
 
     bool InitVulkanIfNeeded(uint32_t width, uint32_t height, std::string& outError);
-    bool RebuildSceneFromCachedSource(std::string& outError);
+    bool RebuildSceneFromCachedSource(std::string& outError,
+                                      std::unique_ptr<wallpaper::fs::VFS> existingVfs = nullptr);
     void ClearSceneVideoTextures();
     void HandleVulkanFrame(const uint8_t* bgra, uint32_t width, uint32_t height, uint32_t stride);
 
@@ -133,12 +145,15 @@ private:
     int                     m_fitMode { 0 }; // 0 = fill, 1 = fit, 2 = stretch
 
     FrameConsumer m_frameConsumer;
+    ShmWriter*    m_shm { nullptr };
     bool          m_loaded { false };
     bool          m_isVideo { false };
     bool          m_isWeb { false };
     bool          m_paused { false };
     uint32_t      m_width { 0 };
     uint32_t      m_height { 0 };
+    uint32_t      m_logicalWidth { 0 };
+    uint32_t      m_logicalHeight { 0 };
     uint32_t      m_targetFps { 30 };
 };
 

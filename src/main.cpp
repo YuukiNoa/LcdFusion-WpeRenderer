@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -35,8 +36,20 @@ using json = nlohmann::json;
 namespace
 {
 
-std::mutex g_stdoutMutex;
-HANDLE     g_pipeOut = INVALID_HANDLE_VALUE;
+struct IpcState {
+    std::mutex              cmdMutex;
+    std::condition_variable cmdCv;
+    std::deque<json>        cmdQueue;
+    bool                    stdinClosed { false };
+    std::atomic<bool>       pipeBroken { false };
+    std::atomic<bool>       stopRequested { false };
+    HANDLE                  hPipeIn { INVALID_HANDLE_VALUE };
+    HANDLE                  hStopEvent { nullptr };
+};
+
+std::mutex                g_stdoutMutex;
+HANDLE                    g_pipeOut = INVALID_HANDLE_VALUE;
+std::weak_ptr<IpcState>   g_activeIpcState;
 
 std::wstring Utf8ToWideLocal(const std::string& s) {
     if (s.empty()) return {};
@@ -47,10 +60,10 @@ std::wstring Utf8ToWideLocal(const std::string& s) {
     return out;
 }
 
-HANDLE OpenNamedPipeWithRetry(const std::string& pipePathUtf8, DWORD access) {
+HANDLE OpenNamedPipeWithRetry(const std::string& pipePathUtf8, DWORD access, DWORD flags = 0) {
     std::wstring wide = Utf8ToWideLocal(pipePathUtf8);
     for (int attempt = 0; attempt < 40; ++attempt) {
-        HANDLE h = CreateFileW(wide.c_str(), access, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(wide.c_str(), access, 0, nullptr, OPEN_EXISTING, flags, nullptr);
         if (h != INVALID_HANDLE_VALUE) return h;
         DWORD err = GetLastError();
         if (err == ERROR_PIPE_BUSY || err == ERROR_FILE_NOT_FOUND) {
@@ -65,21 +78,39 @@ HANDLE OpenNamedPipeWithRetry(const std::string& pipePathUtf8, DWORD access) {
 void EmitJson(const json& obj) {
     std::string line = obj.dump(-1, ' ', false, json::error_handler_t::replace);
     line.push_back('\n');
-    std::lock_guard<std::mutex> lock(g_stdoutMutex);
-    if (g_pipeOut != INVALID_HANDLE_VALUE) {
-        const char* ptr = line.data();
-        std::size_t rem = line.size();
-        while (rem > 0) {
-            DWORD written = 0;
-            DWORD chunk   = static_cast<DWORD>(std::min<std::size_t>(rem, 65536));
-            if (! WriteFile(g_pipeOut, ptr, chunk, &written, nullptr) || written == 0) break;
-            ptr += written;
-            rem -= written;
+    bool brokenPipe = false;
+    {
+        std::lock_guard<std::mutex> lock(g_stdoutMutex);
+        if (g_pipeOut != INVALID_HANDLE_VALUE) {
+            const char* ptr = line.data();
+            std::size_t rem = line.size();
+            while (rem > 0) {
+                DWORD written = 0;
+                DWORD chunk   = static_cast<DWORD>(std::min<std::size_t>(rem, 65536));
+                if (! WriteFile(g_pipeOut, ptr, chunk, &written, nullptr) || written == 0) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) {
+                        brokenPipe = true;
+                    }
+                    break;
+                }
+                ptr += written;
+                rem -= written;
+            }
+        } else {
+            std::fwrite(line.data(), 1, line.size(), stdout);
+            std::fflush(stdout);
         }
-        FlushFileBuffers(g_pipeOut);
-    } else {
-        std::fwrite(line.data(), 1, line.size(), stdout);
-        std::fflush(stdout);
+    }
+    if (brokenPipe) {
+        if (auto st = g_activeIpcState.lock()) {
+            st->pipeBroken.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(st->cmdMutex);
+                st->stdinClosed = true;
+            }
+            st->cmdCv.notify_one();
+        }
     }
 }
 
@@ -213,6 +244,10 @@ int RunDumpMode(int argc, char** argv) {
             req.width = ClampDim(std::atoi(nextVal().c_str()), 480);
         else if (arg == "--height")
             req.height = ClampDim(std::atoi(nextVal().c_str()), 480);
+        else if (arg == "--logical-width")
+            req.logicalWidth = ClampDim(std::atoi(nextVal().c_str()), 0);
+        else if (arg == "--logical-height")
+            req.logicalHeight = ClampDim(std::atoi(nextVal().c_str()), 0);
         else if (arg == "--frames")
             frames = std::clamp(std::atoi(nextVal().c_str()), 1, 600);
         else if (arg == "--dump")
@@ -350,24 +385,36 @@ int RunIpcMode(const std::string& pipeBaseName) {
               pipeBaseName.c_str(),
               lcdfusion_wpe::DiagDescribeProcessContext().c_str());
 
-    HANDLE hPipeIn = INVALID_HANDLE_VALUE;
+    auto ipcState = std::make_shared<IpcState>();
+    {
+        std::lock_guard<std::mutex> lock(g_stdoutMutex);
+        g_activeIpcState = ipcState;
+    }
+
     if (! pipeBaseName.empty()) {
         auto        t0      = std::chrono::steady_clock::now();
         std::string inPath  = "\\\\.\\pipe\\" + pipeBaseName + "_in";
         std::string outPath = "\\\\.\\pipe\\" + pipeBaseName + "_out";
-        hPipeIn             = OpenNamedPipeWithRetry(inPath, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
-        if (hPipeIn == INVALID_HANDLE_VALUE) {
+        ipcState->hPipeIn   = OpenNamedPipeWithRetry(
+            inPath, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_FLAG_OVERLAPPED);
+        if (ipcState->hPipeIn == INVALID_HANDLE_VALUE) {
             DWORD err = GetLastError();
             DIAG_ERROR("Main", "Failed to open IPC input pipe: %s (err=%lu)", inPath.c_str(), err);
             std::fprintf(stderr, "Failed to open IPC input pipe: %s (err=%lu)\n", inPath.c_str(), err);
             return 3;
         }
+        ipcState->hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_pipeOut = OpenNamedPipeWithRetry(outPath, FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE);
         if (g_pipeOut == INVALID_HANDLE_VALUE) {
             DWORD err = GetLastError();
             DIAG_ERROR("Main", "Failed to open IPC output pipe: %s (err=%lu)", outPath.c_str(), err);
             std::fprintf(stderr, "Failed to open IPC output pipe: %s (err=%lu)\n", outPath.c_str(), err);
-            CloseHandle(hPipeIn);
+            CloseHandle(ipcState->hPipeIn);
+            ipcState->hPipeIn = INVALID_HANDLE_VALUE;
+            if (ipcState->hStopEvent) {
+                CloseHandle(ipcState->hStopEvent);
+                ipcState->hStopEvent = nullptr;
+            }
             return 3;
         }
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -382,12 +429,7 @@ int RunIpcMode(const std::string& pipeBaseName) {
         });
     });
 
-    std::mutex              cmdMutex;
-    std::condition_variable cmdCv;
-    std::deque<json>        cmdQueue;
-    bool                    stdinClosed = false;
-
-    auto processLine = [&](std::string line) {
+    auto processLine = [](const std::shared_ptr<IpcState>& st, std::string line) {
         // Strip CR if present
         if (! line.empty() && line.back() == '\r') line.pop_back();
         // Strip UTF-8 BOM if accidentally sent on first line
@@ -402,41 +444,100 @@ int RunIpcMode(const std::string& pipeBaseName) {
             auto obj = json::parse(line);
             if (obj.is_object()) {
                 {
-                    std::lock_guard<std::mutex> lock(cmdMutex);
-                    cmdQueue.push_back(std::move(obj));
+                    std::lock_guard<std::mutex> lock(st->cmdMutex);
+                    st->cmdQueue.push_back(std::move(obj));
                 }
-                cmdCv.notify_one();
+                st->cmdCv.notify_one();
             }
         } catch (const std::exception& ex) {
             EmitError("BAD_JSON", ex.what());
         }
     };
 
-    std::thread readerThread([&]() {
-        if (hPipeIn != INVALID_HANDLE_VALUE) {
+    constexpr std::size_t kMaxIpcLineBytes = 4u * 1024u * 1024u; // 4 MB cap
+    std::thread readerThread([ipcState, processLine]() {
+        if (ipcState->hPipeIn != INVALID_HANDLE_VALUE) {
             std::string acc;
+            bool        discardUntilNl = false;
             char        buf[4096];
-            DWORD       bytesRead = 0;
-            while (ReadFile(hPipeIn, buf, sizeof(buf), &bytesRead, nullptr) && bytesRead > 0) {
-                acc.append(buf, bytesRead);
+            HANDLE      hReadEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            while (! ipcState->stopRequested.load(std::memory_order_acquire)) {
+                OVERLAPPED ov {};
+                ov.hEvent = hReadEvent;
+                if (hReadEvent) ResetEvent(hReadEvent);
+
+                DWORD bytesRead = 0;
+                BOOL  ok        = ReadFile(ipcState->hPipeIn, buf, sizeof(buf), &bytesRead, &ov);
+                if (! ok) {
+                    DWORD err = GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        HANDLE waits[2] = { hReadEvent, ipcState->hStopEvent };
+                        DWORD  count    = ipcState->hStopEvent ? 2u : 1u;
+                        DWORD  wr       = WaitForMultipleObjects(count, waits, FALSE, INFINITE);
+                        if (wr != WAIT_OBJECT_0) {
+                            CancelIoEx(ipcState->hPipeIn, &ov);
+                            DWORD dummy = 0;
+                            GetOverlappedResult(ipcState->hPipeIn, &ov, &dummy, TRUE);
+                            break;
+                        }
+                        if (! GetOverlappedResult(ipcState->hPipeIn, &ov, &bytesRead, FALSE) ||
+                            bytesRead == 0) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else if (bytesRead == 0) {
+                    break;
+                }
+
+                if (discardUntilNl) {
+                    const char* nlPtr = static_cast<const char*>(std::memchr(buf, '\n', bytesRead));
+                    if (! nlPtr) continue;
+                    discardUntilNl = false;
+                    std::size_t remOff = static_cast<std::size_t>(nlPtr - buf) + 1;
+                    if (remOff < bytesRead) {
+                        acc.append(buf + remOff, bytesRead - remOff);
+                    }
+                } else {
+                    acc.append(buf, bytesRead);
+                }
+
                 std::size_t nl = 0;
                 while ((nl = acc.find('\n')) != std::string::npos) {
-                    processLine(acc.substr(0, nl));
+                    if (nl <= kMaxIpcLineBytes) {
+                        processLine(ipcState, acc.substr(0, nl));
+                    } else {
+                        EmitError("LINE_TOO_LONG", "IPC command exceeded 4 MB limit");
+                    }
                     acc.erase(0, nl + 1);
                 }
+                if (acc.size() > kMaxIpcLineBytes) {
+                    acc.clear();
+                    discardUntilNl = true;
+                    EmitError("LINE_TOO_LONG", "IPC command exceeded 4 MB limit");
+                }
             }
-            if (! acc.empty()) processLine(acc);
+            if (hReadEvent) CloseHandle(hReadEvent);
+            if (! discardUntilNl && ! acc.empty() && acc.size() <= kMaxIpcLineBytes &&
+                ! ipcState->stopRequested.load(std::memory_order_acquire)) {
+                processLine(ipcState, std::move(acc));
+            }
         } else {
             std::string line;
             while (std::getline(std::cin, line)) {
-                processLine(std::move(line));
+                if (line.size() > kMaxIpcLineBytes) {
+                    EmitError("LINE_TOO_LONG", "IPC command exceeded 4 MB limit");
+                    continue;
+                }
+                processLine(ipcState, std::move(line));
             }
         }
         {
-            std::lock_guard<std::mutex> lock(cmdMutex);
-            stdinClosed = true;
+            std::lock_guard<std::mutex> lock(ipcState->cmdMutex);
+            ipcState->stdinClosed = true;
         }
-        cmdCv.notify_one();
+        ipcState->cmdCv.notify_one();
     });
 
     // Opt out of Windows 11 EcoQoS and Timer Resolution Throttling so offscreen rendering
@@ -460,6 +561,7 @@ int RunIpcMode(const std::string& pipeBaseName) {
     lcdfusion_wpe::RendererEngine engine;
     lcdfusion_wpe::ShmWriter      shm;
 
+    engine.SetShmWriter(&shm);
     engine.SetFrameConsumer([&](const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t stride) {
         shm.PublishFrame(bgra, w, h, stride);
     });
@@ -474,20 +576,24 @@ int RunIpcMode(const std::string& pipeBaseName) {
         // Drain all queued commands first
         std::deque<json> pending;
         {
-            std::unique_lock<std::mutex> lock(cmdMutex);
-            if (cmdQueue.empty() && ! stdinClosed) {
+            std::unique_lock<std::mutex> lock(ipcState->cmdMutex);
+            if (ipcState->cmdQueue.empty() && ! ipcState->stdinClosed) {
                 if (! engine.IsLoaded() || paused) {
-                    cmdCv.wait(lock, [&]() { return ! cmdQueue.empty() || stdinClosed; });
+                    ipcState->cmdCv.wait(lock, [&]() {
+                        return ! ipcState->cmdQueue.empty() || ipcState->stdinClosed;
+                    });
                 } else {
                     auto now = std::chrono::steady_clock::now();
                     if (now < nextFrame) {
-                        cmdCv.wait_until(
-                            lock, nextFrame, [&]() { return ! cmdQueue.empty() || stdinClosed; });
+                        ipcState->cmdCv.wait_until(lock, nextFrame, [&]() {
+                            return ! ipcState->cmdQueue.empty() || ipcState->stdinClosed;
+                        });
                     }
                 }
             }
-            pending.swap(cmdQueue);
-            if (pending.empty() && stdinClosed) {
+            pending.swap(ipcState->cmdQueue);
+            if (ipcState->pipeBroken.load(std::memory_order_acquire) ||
+                (pending.empty() && ipcState->stdinClosed)) {
                 quit = true;
             }
         }
@@ -510,6 +616,17 @@ int RunIpcMode(const std::string& pipeBaseName) {
                     }
                 }
                 if (superseded) continue;
+            } else if (cmd == "sensors") {
+                // Coalesce superseded sensors commands in the same batch; only the latest matters.
+                bool superseded = false;
+                for (std::size_t j = idx + 1; j < pending.size(); ++j) {
+                    std::string nextCmd = pending[j].value("cmd", "");
+                    if (nextCmd == "sensors" || nextCmd == "quit") {
+                        superseded = true;
+                        break;
+                    }
+                }
+                if (superseded) continue;
             }
 
             if (cmd == "load") {
@@ -517,18 +634,20 @@ int RunIpcMode(const std::string& pipeBaseName) {
                 req.dir     = msg.value("dir", "");
                 req.assets  = msg.value("assets", "");
                 req.shmName = msg.value("shm", "");
-                req.width   = ClampDim(msg.value("width", 480), 480);
-                req.height  = ClampDim(msg.value("height", 480), 480);
-                req.fps     = ClampFps(msg.value("fps", 30), 30);
-                req.fitMode = msg.value("fit", "fill");
-                req.gpu     = ParseGpuFromJson(msg);
+                req.width         = ClampDim(msg.value("width", 480), 480);
+                req.height        = ClampDim(msg.value("height", 480), 480);
+                req.logicalWidth  = ClampDim(msg.value("logicalWidth", 0), req.width);
+                req.logicalHeight = ClampDim(msg.value("logicalHeight", 0), req.height);
+                req.fps           = ClampFps(msg.value("fps", 30), 30);
+                req.fitMode       = msg.value("fit", "fill");
+                req.gpu           = ParseGpuFromJson(msg);
                 if (msg.contains("props") && msg["props"].is_object()) {
                     req.initialPropsJson = msg["props"].dump();
                 }
                 targetFps   = req.fps;
 
-                DIAG_INFO("Main", "CMD load: dir=\"%s\" size=%ux%u fps=%u fit=%s shm=\"%s\" gpuName=\"%s\" hasLuid=%d",
-                          req.dir.c_str(), req.width, req.height, req.fps, req.fitMode.c_str(),
+                DIAG_INFO("Main", "CMD load: dir=\"%s\" size=%ux%u logical=%ux%u fps=%u fit=%s shm=\"%s\" gpuName=\"%s\" hasLuid=%d",
+                          req.dir.c_str(), req.width, req.height, req.logicalWidth, req.logicalHeight, req.fps, req.fitMode.c_str(),
                           req.shmName.c_str(), req.gpu.name.c_str(), req.gpu.hasLuid ? 1 : 0);
 
                 std::string err, code;
@@ -559,38 +678,55 @@ int RunIpcMode(const std::string& pipeBaseName) {
             } else if (cmd == "resize") {
                 uint32_t    newW    = ClampDim(msg.value("width", static_cast<int>(engine.Width())), 480);
                 uint32_t    newH    = ClampDim(msg.value("height", static_cast<int>(engine.Height())), 480);
+                uint32_t    newLogW = ClampDim(msg.value("logicalWidth", 0), newW);
+                uint32_t    newLogH = ClampDim(msg.value("logicalHeight", 0), newH);
                 uint32_t    newFps  = ClampFps(msg.value("fps", static_cast<int>(targetFps)), targetFps);
                 std::string newShm  = msg.value("shm", "");
                 std::string newFit  = msg.value("fit", "");
                 targetFps           = newFps;
 
-                DIAG_INFO("Main", "CMD resize: %ux%u fps=%u fit=%s shm=\"%s\"",
-                          newW, newH, newFps, newFit.c_str(), newShm.c_str());
+                DIAG_INFO("Main", "CMD resize: %ux%u logical=%ux%u fps=%u fit=%s shm=\"%s\"",
+                          newW, newH, newLogW, newLogH, newFps, newFit.c_str(), newShm.c_str());
 
-                std::string err;
+                std::string              err;
+                lcdfusion_wpe::ShmWriter nextShm;
+                bool                     hasNextShm = false;
                 if (! newShm.empty()) {
-                    if (! shm.Open(newShm, newW, newH, err)) {
+                    if (! nextShm.Open(newShm, newW, newH, err)) {
                         DIAG_ERROR("Main", "resize shm.Open failed: %s", err.c_str());
                         EmitError("SHM_OPEN_FAILED", err);
                         continue;
                     }
+                    hasNextShm = true;
                 }
                 if (engine.IsLoaded()) {
                     engine.SetTargetFps(targetFps);
                     if (! newFit.empty()) {
                         engine.SetFitMode(newFit);
                     }
-                    if (! engine.Resize(newW, newH, err)) {
+                    if (! engine.Resize(newW, newH, err, newLogW, newLogH)) {
                         DIAG_ERROR("Main", "resize engine.Resize failed: %s", err.c_str());
-                        shm.SetState(lcdfusion_wpe::kShmStateError);
+                        if (hasNextShm) {
+                            nextShm.SetState(lcdfusion_wpe::kShmStateError);
+                            nextShm.Close();
+                        } else {
+                            shm.SetState(lcdfusion_wpe::kShmStateError);
+                        }
                         EmitError("RESIZE_FAILED", err);
                         continue;
+                    }
+                    if (hasNextShm) {
+                        shm.Swap(nextShm);
+                        nextShm.Close();
                     }
                     shm.SetState(paused ? lcdfusion_wpe::kShmStatePaused
                                         : lcdfusion_wpe::kShmStateRunning);
                     if (! paused) {
                         engine.RenderFrame(1.0 / static_cast<double>(targetFps));
                     }
+                } else if (hasNextShm) {
+                    shm.Swap(nextShm);
+                    nextShm.Close();
                 }
                 lastFrame = std::chrono::steady_clock::now();
                 nextFrame = lastFrame;
@@ -638,13 +774,24 @@ int RunIpcMode(const std::string& pipeBaseName) {
                 engine.RenderFrame(dt);
 
                 auto framePeriod =
-                    std::chrono::microseconds(1000000LL / static_cast<long long>(targetFps));
-                nextFrame = now + framePeriod;
+                    std::chrono::nanoseconds(1000000000LL / static_cast<long long>(targetFps));
+                nextFrame += framePeriod;
+                auto after = std::chrono::steady_clock::now();
+                if (after - nextFrame > framePeriod * 2) {
+                    nextFrame = after + framePeriod;
+                }
             }
         }
     }
 
-    DIAG_INFO("Main", "RunIpcMode shutting down (stdinClosed=%d)", stdinClosed ? 1 : 0);
+    bool wasClosed = false;
+    {
+        std::lock_guard<std::mutex> lock(ipcState->cmdMutex);
+        wasClosed = ipcState->stdinClosed;
+    }
+    DIAG_INFO("Main", "RunIpcMode shutting down (stdinClosed=%d pipeBroken=%d)",
+              wasClosed ? 1 : 0,
+              ipcState->pipeBroken.load(std::memory_order_acquire) ? 1 : 0);
     lcdfusion_wpe::DiagSetIpcSink({});
     shm.Close();
     engine.Shutdown();
@@ -652,18 +799,30 @@ int RunIpcMode(const std::string& pipeBaseName) {
     if (hWinmm) FreeLibrary(hWinmm);
     {
         std::lock_guard<std::mutex> lock(g_stdoutMutex);
+        g_activeIpcState.reset();
         if (g_pipeOut != INVALID_HANDLE_VALUE) {
             CloseHandle(g_pipeOut);
             g_pipeOut = INVALID_HANDLE_VALUE;
         }
     }
-    if (hPipeIn != INVALID_HANDLE_VALUE) {
-        CancelIoEx(hPipeIn, nullptr);
-        CloseHandle(hPipeIn);
-        hPipeIn = INVALID_HANDLE_VALUE;
-    }
-    if (readerThread.joinable()) {
-        // On normal quit command stdin/pipe might still be open; detach if host hasn't closed pipe yet.
+    if (ipcState->hPipeIn != INVALID_HANDLE_VALUE) {
+        ipcState->stopRequested.store(true, std::memory_order_release);
+        if (ipcState->hStopEvent) {
+            SetEvent(ipcState->hStopEvent);
+        }
+        CancelIoEx(ipcState->hPipeIn, nullptr);
+        if (readerThread.joinable()) {
+            readerThread.join();
+        }
+        CloseHandle(ipcState->hPipeIn);
+        ipcState->hPipeIn = INVALID_HANDLE_VALUE;
+        if (ipcState->hStopEvent) {
+            CloseHandle(ipcState->hStopEvent);
+            ipcState->hStopEvent = nullptr;
+        }
+    } else if (readerThread.joinable()) {
+        // On normal quit command in stdin mode, std::getline might still block on stdin;
+        // ipcState is heap-owned via shared_ptr so detaching is memory-safe.
         readerThread.detach();
     }
     return 0;

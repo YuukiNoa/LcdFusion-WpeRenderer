@@ -15,8 +15,7 @@ constexpr uint32_t kShmStateRunning = 1u;
 constexpr uint32_t kShmStatePaused  = 2u;
 constexpr uint32_t kShmStateError   = 3u;
 
-#pragma pack(push, 1)
-struct ShmHeader {
+struct alignas(8) ShmHeader {
     uint32_t magic;       // offset 0
     uint32_t version;     // offset 4
     uint32_t width;       // offset 8
@@ -27,9 +26,9 @@ struct ShmHeader {
     uint32_t state;       // offset 32
     uint32_t reserved[7]; // offset 36..63
 };
-#pragma pack(pop)
 
 static_assert(sizeof(ShmHeader) == 64, "ShmHeader must be exactly 64 bytes");
+static_assert(alignof(ShmHeader) >= 8, "ShmHeader must be at least 8-byte aligned for atomic_ref");
 static_assert(offsetof(ShmHeader, magic) == 0);
 static_assert(offsetof(ShmHeader, version) == 4);
 static_assert(offsetof(ShmHeader, width) == 8);
@@ -49,12 +48,18 @@ public:
 
     bool Open(const std::string& shmNameUtf8, uint32_t width, uint32_t height, std::string& outError);
     void Close();
+    void Swap(ShmWriter& other) noexcept;
     bool IsOpen() const { return m_view != nullptr; }
 
     void SetState(uint32_t state);
+    bool AcquireBackSlot(uint32_t width, uint32_t height, uint8_t*& outDst, uint32_t& outStride);
+    bool CommitBackSlot();
     bool PublishFrame(const uint8_t* bgraPixels, uint32_t width, uint32_t height, uint32_t srcStride);
 
     uint64_t FrameSeq() const { return m_frameSeq; }
+    uint32_t Width() const { return m_width; }
+    uint32_t Height() const { return m_height; }
+    uint32_t Stride() const { return m_stride; }
 
 private:
     void*       m_mapping { nullptr };
@@ -64,6 +69,8 @@ private:
     uint32_t    m_height { 0 };
     uint32_t    m_stride { 0 };
     uint32_t    m_activeSlot { 0 };
+    uint32_t    m_pendingSlot { 0 };
+    bool        m_hasPendingSlot { false };
     uint64_t    m_frameSeq { 0 };
 };
 

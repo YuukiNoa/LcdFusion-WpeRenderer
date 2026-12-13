@@ -35,6 +35,56 @@ const GUID kSubformatIeeeFloat = {
 const GUID kSubformatPcm = {
     0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 }
 };
+constexpr GUID kIidMMNotificationClient = {
+    0x7991EEC9, 0x7E89, 0x4D85, { 0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0 }
+};
+
+class EndpointNotificationClient final : public IMMNotificationClient {
+public:
+    explicit EndpointNotificationClient(std::atomic<bool>& changedFlag): m_changed(changedFlag) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (! ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIidMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD /*dwNewState*/) override {
+        m_changed.store(true, std::memory_order_release);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR /*pwstrDeviceId*/) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) override {
+        m_changed.store(true, std::memory_order_release);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role,
+                                                     LPCWSTR /*pwstrDefaultDeviceId*/) override {
+        if (flow == eRender && role == eConsole) {
+            m_changed.store(true, std::memory_order_release);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR /*pwstrDeviceId*/,
+                                                     const PROPERTYKEY /*key*/) override {
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> m_ref { 1 };
+    std::atomic<bool>& m_changed;
+};
 
 struct FftTables2048 {
     static constexpr std::size_t N = 2048;
@@ -93,34 +143,67 @@ void Radix2Fft2048(std::array<std::complex<float>, 2048>& a) {
     }
 }
 
-bool IsFloatFormat(const WAVEFORMATEX* wf) {
-    if (! wf) return false;
-    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
-    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
+enum class WasapiSampleFormat
+{
+    Unsupported,
+    Float32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+};
+
+WasapiSampleFormat DetectSampleFormat(const WAVEFORMATEX* wf) {
+    if (! wf) return WasapiSampleFormat::Unsupported;
+    bool isFloat = false;
+    bool isPcm   = false;
+    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+        isFloat = true;
+    } else if (wf->wFormatTag == WAVE_FORMAT_PCM) {
+        isPcm = true;
+    } else if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
         const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
-        return IsEqualGUID(ext->SubFormat, kSubformatIeeeFloat) != 0;
+        if (IsEqualGUID(ext->SubFormat, kSubformatIeeeFloat) != 0)
+            isFloat = true;
+        else if (IsEqualGUID(ext->SubFormat, kSubformatPcm) != 0)
+            isPcm = true;
     }
-    return false;
+
+    if (isFloat && wf->wBitsPerSample == 32) return WasapiSampleFormat::Float32;
+    if (isPcm) {
+        if (wf->wBitsPerSample == 16) return WasapiSampleFormat::Pcm16;
+        if (wf->wBitsPerSample == 24) return WasapiSampleFormat::Pcm24;
+        if (wf->wBitsPerSample == 32) return WasapiSampleFormat::Pcm32;
+    }
+    return WasapiSampleFormat::Unsupported;
 }
 
-bool IsPcm16Format(const WAVEFORMATEX* wf) {
-    if (! wf || wf->wBitsPerSample != 16) return false;
-    if (wf->wFormatTag == WAVE_FORMAT_PCM) return true;
-    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
-        return IsEqualGUID(ext->SubFormat, kSubformatPcm) != 0;
+const char* SampleFormatName(WasapiSampleFormat fmt) {
+    switch (fmt) {
+    case WasapiSampleFormat::Float32: return "float32";
+    case WasapiSampleFormat::Pcm16: return "pcm16";
+    case WasapiSampleFormat::Pcm24: return "pcm24";
+    case WasapiSampleFormat::Pcm32: return "pcm32";
+    default: return "unsupported";
     }
-    return false;
 }
 
-void WaitHighResMs(HANDLE hTimer, double ms) {
+void WaitHighResOrStop(HANDLE hStopEvent, HANDLE hTimer, double ms) {
     if (hTimer != nullptr) {
         LARGE_INTEGER due {};
         due.QuadPart = -static_cast<LONGLONG>(ms * 10000.0);
         if (SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(hTimer, static_cast<DWORD>(ms + 20.0));
+            if (hStopEvent != nullptr) {
+                HANDLE handles[2] = { hStopEvent, hTimer };
+                WaitForMultipleObjects(2, handles, FALSE, static_cast<DWORD>(ms + 20.0));
+            } else {
+                WaitForSingleObject(hTimer, static_cast<DWORD>(ms + 20.0));
+            }
             return;
         }
+    }
+    if (hStopEvent != nullptr) {
+        WaitForSingleObject(hStopEvent, std::max<DWORD>(1, static_cast<DWORD>(ms)));
+        return;
     }
     Sleep(std::max<DWORD>(1, static_cast<DWORD>(ms)));
 }
@@ -128,6 +211,7 @@ void WaitHighResMs(HANDLE hTimer, double ms) {
 } // namespace
 
 WasapiAudioAnalyzer::WasapiAudioAnalyzer() {
+    m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     // Smooth asymmetric Hann window peaking at u = 0.72 (toward newest samples):
     // reduces window group delay from ~10.7 ms to ~6.0 ms at 48 kHz while preserving clean sidelobes
     // and coherent gain of ~0.5.
@@ -139,22 +223,44 @@ WasapiAudioAnalyzer::WasapiAudioAnalyzer() {
     }
 }
 
-WasapiAudioAnalyzer::~WasapiAudioAnalyzer() { Stop(); }
+WasapiAudioAnalyzer::~WasapiAudioAnalyzer() {
+    Stop();
+    if (m_stopEvent) {
+        CloseHandle(static_cast<HANDLE>(m_stopEvent));
+        m_stopEvent = nullptr;
+    }
+}
 
 void WasapiAudioAnalyzer::Start() {
     bool expected = false;
     if (! m_running.compare_exchange_strong(expected, true)) return;
+    if (m_stopEvent) ResetEvent(static_cast<HANDLE>(m_stopEvent));
     m_thread = std::thread(&WasapiAudioAnalyzer::CaptureLoop, this);
 }
 
 void WasapiAudioAnalyzer::Stop() {
     m_running.store(false);
+    if (m_stopEvent) SetEvent(static_cast<HANDLE>(m_stopEvent));
     if (m_thread.joinable()) {
         m_thread.join();
     }
 }
 
-void WasapiAudioAnalyzer::SetPaused(bool paused) { m_paused.store(paused); }
+void WasapiAudioAnalyzer::SetPaused(bool paused) {
+    bool wasPaused = m_paused.exchange(paused);
+    if (paused && ! wasPaused) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_spectrum = AudioSpectrumData {};
+        }
+        {
+            std::lock_guard<std::mutex> ringLock(m_ringMutex);
+            m_ringL.fill(0.0f);
+            m_ringR.fill(0.0f);
+            m_ringPos = 0;
+        }
+    }
+}
 
 void WasapiAudioAnalyzer::GetSpectrum(AudioSpectrumData& out) const {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -164,18 +270,54 @@ void WasapiAudioAnalyzer::GetSpectrum(AudioSpectrumData& out) const {
 void WasapiAudioAnalyzer::FeedPcmSamples(const float* left, const float* right,
                                          std::size_t frameCount) {
     if (! left || ! right || frameCount == 0) return;
-    PushSamplesOnly(left, right, frameCount);
-    float dt = static_cast<float>(frameCount) / static_cast<float>(m_sampleRate > 0 ? m_sampleRate : 48000);
+    {
+        std::lock_guard<std::mutex> ringLock(m_ringMutex);
+        PushSamplesOnlyLocked(left, right, frameCount);
+    }
+    const uint32_t sr = m_sampleRate.load(std::memory_order_relaxed);
+    float          dt = static_cast<float>(frameCount) / static_cast<float>(sr > 0 ? sr : 48000);
     ComputeBandsFromWindow(std::clamp(dt, 0.005f, 0.05f));
 }
 
-void WasapiAudioAnalyzer::PushSamplesOnly(const float* left, const float* right,
-                                          std::size_t frameCount) {
+void WasapiAudioAnalyzer::PushSamplesOnlyLocked(const float* left, const float* right,
+                                                std::size_t frameCount) {
     for (std::size_t i = 0; i < frameCount; ++i) {
         m_ringL[m_ringPos] = left[i];
         m_ringR[m_ringPos] = right[i];
         m_ringPos          = (m_ringPos + 1) % kWindowSize;
     }
+}
+
+void WasapiAudioAnalyzer::EnsureBandTable(uint32_t sampleRate) {
+    const uint32_t srU = sampleRate > 0 ? sampleRate : 48000u;
+    if (m_bandTableSampleRate == srU) return;
+
+    const double     sr    = static_cast<double>(srU);
+    const double     binHz = sr / static_cast<double>(kFftSize);
+    const double     fMin  = 30.0;
+    const double     fMax  = std::min(12000.0, sr * 0.45);
+    constexpr double kExp  = 1.85;
+
+    for (std::size_t b = 0; b < 64; ++b) {
+        double    t0 = static_cast<double>(b) / 64.0;
+        double    t1 = static_cast<double>(b + 1) / 64.0;
+        double    f0 = fMin + (fMax - fMin) * std::pow(t0, kExp);
+        double    f1 = fMin + (fMax - fMin) * std::pow(t1, kExp);
+        double    fc = 0.5 * (f0 + f1);
+        double    b0 = f0 / binHz;
+        double    b1 = f1 / binHz;
+        BandEntry e {};
+        e.b0     = b0;
+        e.b1     = b1;
+        e.bm     = 0.5 * (b0 + b1);
+        e.narrow = (b1 - b0 <= 1.25);
+        e.k0     = std::clamp<std::size_t>(static_cast<std::size_t>(std::floor(b0)), 1, kHalfBins);
+        e.k1     = std::clamp<std::size_t>(static_cast<std::size_t>(std::ceil(b1)), e.k0, kHalfBins);
+        float t  = static_cast<float>(std::pow(std::max(fc, 30.0) / 220.0, 0.45));
+        e.tilt   = std::clamp(t, 0.72f, 4.2f);
+        m_bandTable[b] = e;
+    }
+    m_bandTableSampleRate = srU;
 }
 
 void WasapiAudioAnalyzer::DecayTowardSilence(float dtSec) {
@@ -206,123 +348,102 @@ void WasapiAudioAnalyzer::DecayTowardSilence(float dtSec) {
 }
 
 void WasapiAudioAnalyzer::ComputeBandsFromWindow(float dtSec) {
-    std::array<std::complex<float>, kFftSize> fftL {};
-    std::array<std::complex<float>, kFftSize> fftR {};
-
-    // Remove DC offset so low bands [0..2] never get biased by DC drift.
-    float meanL = 0.0f;
-    float meanR = 0.0f;
-    for (std::size_t i = 0; i < kWindowSize; ++i) {
-        meanL += m_ringL[i];
-        meanR += m_ringR[i];
-    }
-    meanL /= static_cast<float>(kWindowSize);
-    meanR /= static_cast<float>(kWindowSize);
-
-    for (std::size_t i = 0; i < kWindowSize; ++i) {
-        std::size_t idx = (m_ringPos + i) % kWindowSize;
-        float       w   = m_window[i];
-        fftL[i]         = std::complex<float>((m_ringL[idx] - meanL) * w, 0.0f);
-        fftR[i]         = std::complex<float>((m_ringR[idx] - meanR) * w, 0.0f);
-    }
-    // Remaining samples [kWindowSize .. kFftSize - 1] stay 0 (2x zero-padding for 23.4 Hz bin spacing).
-
-    Radix2Fft2048(fftL);
-    Radix2Fft2048(fftR);
-
-    // Precompute normalized single-sided magnitude spectrum [0 .. kFftSize/2].
-    // Coherent gain of asymmetric Hann window over kWindowSize samples is 0.5, single-sided factor = 2,
-    // so full-scale sine has magnitude = kWindowSize * 0.25.
-    constexpr std::size_t           kHalfBins = kFftSize / 2;
-    constexpr float                 kNorm     = 1.0f / (static_cast<float>(kWindowSize) * 0.25f);
-    std::array<float, kHalfBins + 1> magSpecL {};
-    std::array<float, kHalfBins + 1> magSpecR {};
-    for (std::size_t k = 1; k <= kHalfBins; ++k) {
-        magSpecL[k] = std::abs(fftL[k]) * kNorm;
-        magSpecR[k] = std::abs(fftR[k]) * kNorm;
-    }
-
-    // Wallpaper Engine compatible 64-band perceptual curve:
-    // 30 Hz .. 12000 Hz with power exponent 1.85 gives:
-    //   - bands 0..10  -> 30..365 Hz (sub-bass + kick + bass)
-    //   - bands 11..32 -> 365..2640 Hz (low-mid + vocals)
-    //   - bands 33..63 -> 2640..12000 Hz (presence + cymbals/air)
-    // Fractional sub-bin interpolation eliminates low-band staircase duplicates.
-    const double sr       = static_cast<double>(m_sampleRate > 0 ? m_sampleRate : 48000);
-    const double binHz    = sr / static_cast<double>(kFftSize);
-    const double fMin     = 30.0;
-    const double fMax     = std::min(12000.0, sr * 0.45);
-    constexpr double kExp = 1.85;
-
-    auto sampleFracBin = [](const std::array<float, kHalfBins + 1>& spec, double binF) -> float {
-        double clamped = std::clamp(binF, 1.0, static_cast<double>(kHalfBins - 1));
-        auto   i0      = static_cast<std::size_t>(std::floor(clamped));
-        auto   i1      = (i0 + 1 <= kHalfBins) ? (i0 + 1) : kHalfBins;
-        float  frac    = static_cast<float>(clamped - static_cast<double>(i0));
-        return spec[i0] * (1.0f - frac) + spec[i1] * frac;
-    };
-
-    auto shapeMagnitude = [](float mag, double fCenter) -> float {
-        // Pink-noise spectral tilt compensation (+~2.7 dB/octave above 220 Hz) matching musical energy.
-        float tilt = static_cast<float>(std::pow(std::max(fCenter, 30.0) / 220.0, 0.45));
-        tilt       = std::clamp(tilt, 0.72f, 4.2f);
-        // Scale linear amplitude to Wallpaper Engine's expected ~0..1.2 range with clean -52 dB noise gate.
-        float v = mag * tilt * 2.2f;
-        if (v < 0.005f) return 0.0f;
-        v -= 0.005f;
-        // Linear below 1.0 (preserves sharp dynamic punch), gentle soft-knee above 1.0.
-        if (v > 1.0f) {
-            v = 1.0f + (v - 1.0f) / (1.0f + 0.55f * (v - 1.0f));
-        }
-        return std::clamp(v, 0.0f, 1.6f);
-    };
-
     std::array<float, 64> rawL {};
     std::array<float, 64> rawR {};
 
-    for (std::size_t b = 0; b < 64; ++b) {
-        double t0 = static_cast<double>(b) / 64.0;
-        double t1 = static_cast<double>(b + 1) / 64.0;
-        double f0 = fMin + (fMax - fMin) * std::pow(t0, kExp);
-        double f1 = fMin + (fMax - fMin) * std::pow(t1, kExp);
-        double fc = 0.5 * (f0 + f1);
+    {
+        std::lock_guard<std::mutex> ringLock(m_ringMutex);
+        const uint32_t              sr = m_sampleRate.load(std::memory_order_relaxed);
+        EnsureBandTable(sr);
 
-        double b0 = f0 / binHz;
-        double b1 = f1 / binHz;
+        // Remove DC offset so low bands [0..2] never get biased by DC drift.
+        float meanL = 0.0f;
+        float meanR = 0.0f;
+        for (std::size_t i = 0; i < kWindowSize; ++i) {
+            meanL += m_ringL[i];
+            meanR += m_ringR[i];
+        }
+        meanL /= static_cast<float>(kWindowSize);
+        meanR /= static_cast<float>(kWindowSize);
 
-        float valL = 0.0f;
-        float valR = 0.0f;
-        if (b1 - b0 <= 1.25) {
-            // Narrow low-frequency band: smooth 3-tap fractional interpolation (no duplicate staircase).
-            double bm = 0.5 * (b0 + b1);
-            valL = 0.25f * sampleFracBin(magSpecL, b0) + 0.50f * sampleFracBin(magSpecL, bm) +
-                   0.25f * sampleFracBin(magSpecL, b1);
-            valR = 0.25f * sampleFracBin(magSpecR, b0) + 0.50f * sampleFracBin(magSpecR, bm) +
-                   0.25f * sampleFracBin(magSpecR, b1);
-        } else {
-            // Wider mid/high band: RMS + peak blend so narrow tonal harmonics and broadband noise both track well.
-            auto k0 = std::clamp<std::size_t>(static_cast<std::size_t>(std::floor(b0)), 1, kHalfBins);
-            auto k1 = std::clamp<std::size_t>(static_cast<std::size_t>(std::ceil(b1)), k0, kHalfBins);
-            float sumSqL = 0.0f, sumSqR = 0.0f;
-            float peakL = 0.0f, peakR = 0.0f;
-            std::size_t cnt = 0;
-            for (std::size_t k = k0; k <= k1; ++k) {
-                float mL = magSpecL[k];
-                float mR = magSpecR[k];
-                sumSqL += mL * mL;
-                sumSqR += mR * mR;
-                peakL = std::max(peakL, mL);
-                peakR = std::max(peakR, mR);
-                ++cnt;
-            }
-            float rmsL = std::sqrt(sumSqL / static_cast<float>(std::max<std::size_t>(1, cnt)));
-            float rmsR = std::sqrt(sumSqR / static_cast<float>(std::max<std::size_t>(1, cnt)));
-            valL       = 0.65f * rmsL + 0.35f * peakL;
-            valR       = 0.65f * rmsR + 0.35f * peakR;
+        // Pack both real channels into one complex FFT: Z[i] = L[i] + j*R[i] (2x faster than two FFTs).
+        for (std::size_t i = 0; i < kWindowSize; ++i) {
+            std::size_t idx = (m_ringPos + i) % kWindowSize;
+            float       w   = m_window[i];
+            m_fftBuf[i]     = std::complex<float>((m_ringL[idx] - meanL) * w,
+                                                  (m_ringR[idx] - meanR) * w);
+        }
+        for (std::size_t i = kWindowSize; i < kFftSize; ++i) {
+            m_fftBuf[i] = std::complex<float>(0.0f, 0.0f);
         }
 
-        rawL[b] = shapeMagnitude(valL, fc);
-        rawR[b] = shapeMagnitude(valR, fc);
+        Radix2Fft2048(m_fftBuf);
+
+        // Unpack L and R single-sided magnitudes via conjugate symmetry:
+        //   L[k] = 0.5 * (Z[k] + conj(Z[N-k])),  R[k] = -0.5j * (Z[k] - conj(Z[N-k]))
+        constexpr float kNormHalf = 0.5f / (static_cast<float>(kWindowSize) * 0.25f);
+        m_magSpecL[0]             = 0.0f;
+        m_magSpecR[0]             = 0.0f;
+        for (std::size_t k = 1; k <= kHalfBins; ++k) {
+            const auto& zPos = m_fftBuf[k];
+            const auto& zNeg = m_fftBuf[(k == kHalfBins) ? kHalfBins : (kFftSize - k)];
+            const float lr   = zPos.real() + zNeg.real();
+            const float li   = zPos.imag() - zNeg.imag();
+            const float rr   = zPos.imag() + zNeg.imag();
+            const float ri   = zNeg.real() - zPos.real();
+            m_magSpecL[k]    = std::hypot(lr, li) * kNormHalf;
+            m_magSpecR[k]    = std::hypot(rr, ri) * kNormHalf;
+        }
+
+        auto sampleFracBin = [](const std::array<float, kHalfBins + 1>& spec, double binF) -> float {
+            double clamped = std::clamp(binF, 1.0, static_cast<double>(kHalfBins - 1));
+            auto   i0      = static_cast<std::size_t>(std::floor(clamped));
+            auto   i1      = (i0 + 1 <= kHalfBins) ? (i0 + 1) : kHalfBins;
+            float  frac    = static_cast<float>(clamped - static_cast<double>(i0));
+            return spec[i0] * (1.0f - frac) + spec[i1] * frac;
+        };
+
+        auto shapeMagnitude = [](float mag, float tilt) -> float {
+            float v = mag * tilt * 2.2f;
+            if (v < 0.005f) return 0.0f;
+            v -= 0.005f;
+            if (v > 1.0f) {
+                v = 1.0f + (v - 1.0f) / (1.0f + 0.55f * (v - 1.0f));
+            }
+            return std::clamp(v, 0.0f, 1.6f);
+        };
+
+        for (std::size_t b = 0; b < 64; ++b) {
+            const auto& be   = m_bandTable[b];
+            float       valL = 0.0f;
+            float       valR = 0.0f;
+            if (be.narrow) {
+                valL = 0.25f * sampleFracBin(m_magSpecL, be.b0) + 0.50f * sampleFracBin(m_magSpecL, be.bm) +
+                       0.25f * sampleFracBin(m_magSpecL, be.b1);
+                valR = 0.25f * sampleFracBin(m_magSpecR, be.b0) + 0.50f * sampleFracBin(m_magSpecR, be.bm) +
+                       0.25f * sampleFracBin(m_magSpecR, be.b1);
+            } else {
+                float       sumSqL = 0.0f, sumSqR = 0.0f;
+                float       peakL = 0.0f, peakR = 0.0f;
+                std::size_t cnt = 0;
+                for (std::size_t k = be.k0; k <= be.k1; ++k) {
+                    float mL = m_magSpecL[k];
+                    float mR = m_magSpecR[k];
+                    sumSqL += mL * mL;
+                    sumSqR += mR * mR;
+                    peakL = std::max(peakL, mL);
+                    peakR = std::max(peakR, mR);
+                    ++cnt;
+                }
+                float rmsL = std::sqrt(sumSqL / static_cast<float>(std::max<std::size_t>(1, cnt)));
+                float rmsR = std::sqrt(sumSqR / static_cast<float>(std::max<std::size_t>(1, cnt)));
+                valL       = 0.65f * rmsL + 0.35f * peakL;
+                valR       = 0.65f * rmsR + 0.35f * peakR;
+            }
+
+            rawL[b] = shapeMagnitude(valL, be.tilt);
+            rawR[b] = shapeMagnitude(valR, be.tilt);
+        }
     }
 
     // Time-normalized fast-attack / crisp-release envelope:
@@ -363,26 +484,29 @@ void WasapiAudioAnalyzer::CaptureLoop() {
     HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool    comOk = SUCCEEDED(hrCom);
 
+    HANDLE hStop  = static_cast<HANDLE>(m_stopEvent);
     HANDLE hTimer = CreateWaitableTimerExW(
         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (! hTimer) {
         hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
 
-    std::vector<float> tmpL;
-    std::vector<float> tmpR;
+    bool loggedUnsupportedFormat = false;
 
     while (m_running.load()) {
         if (m_paused.load()) {
-            WaitHighResMs(hTimer, 30.0);
+            WaitHighResOrStop(hStop, hTimer, 30.0);
             continue;
         }
 
-        IMMDeviceEnumerator* enumerator = nullptr;
-        IMMDevice*           device     = nullptr;
-        IAudioClient*        client     = nullptr;
-        IAudioCaptureClient* capture    = nullptr;
-        WAVEFORMATEX*        wfex       = nullptr;
+        IMMDeviceEnumerator*        enumerator = nullptr;
+        IMMDevice*                  device     = nullptr;
+        IAudioClient*               client     = nullptr;
+        IAudioCaptureClient*        capture    = nullptr;
+        WAVEFORMATEX*               wfex       = nullptr;
+        EndpointNotificationClient* notifCli   = nullptr;
+        bool                        notifReg   = false;
+        std::atomic<bool>           deviceChanged { false };
 
         auto cleanup = [&]() {
             if (client) client->Stop();
@@ -390,6 +514,11 @@ void WasapiAudioAnalyzer::CaptureLoop() {
             if (client) { client->Release(); client = nullptr; }
             if (wfex) { CoTaskMemFree(wfex); wfex = nullptr; }
             if (device) { device->Release(); device = nullptr; }
+            if (enumerator && notifCli && notifReg) {
+                enumerator->UnregisterEndpointNotificationCallback(notifCli);
+                notifReg = false;
+            }
+            if (notifCli) { notifCli->Release(); notifCli = nullptr; }
             if (enumerator) { enumerator->Release(); enumerator = nullptr; }
         };
 
@@ -399,24 +528,20 @@ void WasapiAudioAnalyzer::CaptureLoop() {
                                       __uuidof(IMMDeviceEnumerator),
                                       reinterpret_cast<void**>(&enumerator));
         if (FAILED(hr) || ! enumerator) {
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
+        }
+
+        notifCli = new EndpointNotificationClient(deviceChanged);
+        if (SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(notifCli))) {
+            notifReg = true;
         }
 
         hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
         if (FAILED(hr) || ! device) {
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
-        }
-
-        std::wstring activeDeviceId;
-        {
-            LPWSTR devId = nullptr;
-            if (SUCCEEDED(device->GetId(&devId)) && devId) {
-                activeDeviceId = devId;
-                CoTaskMemFree(devId);
-            }
         }
 
         hr = device->Activate(__uuidof(IAudioClient),
@@ -425,24 +550,30 @@ void WasapiAudioAnalyzer::CaptureLoop() {
                               reinterpret_cast<void**>(&client));
         if (FAILED(hr) || ! client) {
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
         }
 
         hr = client->GetMixFormat(&wfex);
         if (FAILED(hr) || ! wfex || wfex->nChannels == 0) {
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
         }
 
-        const bool isFloat = IsFloatFormat(wfex);
-        const bool isPcm16 = IsPcm16Format(wfex);
-        if (! isFloat && ! isPcm16) {
+        const WasapiSampleFormat sampleFmt = DetectSampleFormat(wfex);
+        if (sampleFmt == WasapiSampleFormat::Unsupported) {
+            if (! loggedUnsupportedFormat) {
+                loggedUnsupportedFormat = true;
+                LOG_ERROR("WasapiAudioAnalyzer: unsupported mix format tag=%u bits=%u (suppressing repeat logs)",
+                          static_cast<unsigned>(wfex->wFormatTag),
+                          static_cast<unsigned>(wfex->wBitsPerSample));
+            }
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
         }
+        loggedUnsupportedFormat = false;
 
         REFERENCE_TIME defPeriod = 100000; // 10 ms default
         REFERENCE_TIME minPeriod = 30000;
@@ -454,7 +585,7 @@ void WasapiAudioAnalyzer::CaptureLoop() {
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, bufDuration, 0, wfex, nullptr);
         if (FAILED(hr)) {
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
         }
 
@@ -462,7 +593,7 @@ void WasapiAudioAnalyzer::CaptureLoop() {
                                 reinterpret_cast<void**>(&capture));
         if (FAILED(hr) || ! capture) {
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
         }
 
@@ -470,56 +601,41 @@ void WasapiAudioAnalyzer::CaptureLoop() {
         if (FAILED(hr)) {
             LOG_ERROR("WasapiAudioAnalyzer: IAudioClient::Start failed hr=0x%08X", static_cast<unsigned>(hr));
             cleanup();
-            WaitHighResMs(hTimer, 400.0);
+            WaitHighResOrStop(hStop, hTimer, 400.0);
             continue;
         }
 
-        m_sampleRate            = wfex->nSamplesPerSec > 0 ? wfex->nSamplesPerSec : 48000;
+        const uint32_t sampleRate = wfex->nSamplesPerSec > 0 ? wfex->nSamplesPerSec : 48000u;
+        m_sampleRate.store(sampleRate, std::memory_order_relaxed);
         const uint32_t channels = wfex->nChannels;
         LOG_INFO("WasapiAudioAnalyzer: loopback active (%u Hz, %u ch, %s, buf=%.1fms)",
-                 m_sampleRate,
+                 sampleRate,
                  channels,
-                 isFloat ? "float32" : "pcm16",
+                 SampleFormatName(sampleFmt),
                  static_cast<double>(bufDuration) / 10000.0);
 
         auto lastAnalyzeTime = std::chrono::steady_clock::now();
         auto lastPacketTime  = lastAnalyzeTime;
-        auto lastDeviceCheck = lastAnalyzeTime;
-        bool deviceChanged   = false;
 
-        while (m_running.load()) {
+        bool loggedUnsupportedFormat = false;
+
+    while (m_running.load()) {
             if (m_paused.load()) {
-                WaitHighResMs(hTimer, 30.0);
+                WaitHighResOrStop(hStop, hTimer, 30.0);
                 lastAnalyzeTime = std::chrono::steady_clock::now();
                 lastPacketTime  = lastAnalyzeTime;
-                lastDeviceCheck = lastAnalyzeTime;
                 continue;
             }
 
-            // Detect Windows default playback device switches (e.g. speakers <-> headphones/Bluetooth)
-            // even when the previous endpoint remains plugged in and never returns a WASAPI error.
-            auto checkNow = std::chrono::steady_clock::now();
-            if (! activeDeviceId.empty() &&
-                std::chrono::duration_cast<std::chrono::milliseconds>(checkNow - lastDeviceCheck).count() >= 1000) {
-                lastDeviceCheck    = checkNow;
-                IMMDevice* curDev  = nullptr;
-                if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &curDev)) && curDev) {
-                    LPWSTR curId = nullptr;
-                    if (SUCCEEDED(curDev->GetId(&curId)) && curId) {
-                        if (activeDeviceId != curId) {
-                            deviceChanged = true;
-                        }
-                        CoTaskMemFree(curId);
-                    }
-                    curDev->Release();
-                }
-                if (deviceChanged) {
-                    LOG_INFO("WasapiAudioAnalyzer: default audio endpoint changed, reconnecting loopback");
+            if (deviceChanged.load(std::memory_order_acquire)) {
+                LOG_INFO("WasapiAudioAnalyzer: default audio endpoint changed, reconnecting loopback");
+                {
+                    std::lock_guard<std::mutex> ringLock(m_ringMutex);
                     m_ringL.fill(0.0f);
                     m_ringR.fill(0.0f);
                     m_ringPos = 0;
-                    break;
                 }
+                break;
             }
 
             UINT32 packetLength = 0;
@@ -535,12 +651,14 @@ void WasapiAudioAnalyzer::CaptureLoop() {
                     float dt        = std::chrono::duration<float>(now - lastAnalyzeTime).count();
                     lastAnalyzeTime = now;
                     DecayTowardSilence(dt);
+                    WaitHighResOrStop(hStop, hTimer, 16.0);
+                } else {
+                    WaitHighResOrStop(hStop, hTimer, 6.5);
                 }
-                WaitHighResMs(hTimer, 2.5);
                 continue;
             }
 
-            // Drain all queued packets into the ring buffer first, then analyze the freshest window once.
+            // Drain all queued packets directly into the ring buffer, then analyze once.
             bool anySamples = false;
             bool allSilent  = true;
             while (packetLength > 0 && m_running.load()) {
@@ -553,30 +671,63 @@ void WasapiAudioAnalyzer::CaptureLoop() {
 
                 if (numFrames > 0) {
                     anySamples = true;
-                    tmpL.resize(numFrames);
-                    tmpR.resize(numFrames);
+                    std::lock_guard<std::mutex> ringLock(m_ringMutex);
                     if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == nullptr) {
-                        std::fill(tmpL.begin(), tmpL.end(), 0.0f);
-                        std::fill(tmpR.begin(), tmpR.end(), 0.0f);
+                        for (UINT32 i = 0; i < numFrames; ++i) {
+                            m_ringL[m_ringPos] = 0.0f;
+                            m_ringR[m_ringPos] = 0.0f;
+                            m_ringPos          = (m_ringPos + 1) % kWindowSize;
+                        }
                     } else {
                         allSilent = false;
-                        if (isFloat) {
+                        if (sampleFmt == WasapiSampleFormat::Float32) {
                             const auto* f = reinterpret_cast<const float*>(data);
                             for (UINT32 i = 0; i < numFrames; ++i) {
-                                tmpL[i] = f[i * channels];
-                                tmpR[i] = (channels > 1) ? f[i * channels + 1] : tmpL[i];
+                                float l            = f[i * channels];
+                                float r            = (channels > 1) ? f[i * channels + 1] : l;
+                                m_ringL[m_ringPos] = l;
+                                m_ringR[m_ringPos] = r;
+                                m_ringPos          = (m_ringPos + 1) % kWindowSize;
                             }
-                        } else {
-                            const auto* s          = reinterpret_cast<const int16_t*>(data);
+                        } else if (sampleFmt == WasapiSampleFormat::Pcm16) {
+                            const auto*     s      = reinterpret_cast<const int16_t*>(data);
                             constexpr float kScale = 1.0f / 32768.0f;
                             for (UINT32 i = 0; i < numFrames; ++i) {
-                                tmpL[i] = static_cast<float>(s[i * channels]) * kScale;
-                                tmpR[i] = (channels > 1) ? static_cast<float>(s[i * channels + 1]) * kScale
-                                                         : tmpL[i];
+                                float l            = static_cast<float>(s[i * channels]) * kScale;
+                                float r            = (channels > 1) ? static_cast<float>(s[i * channels + 1]) * kScale : l;
+                                m_ringL[m_ringPos] = l;
+                                m_ringR[m_ringPos] = r;
+                                m_ringPos          = (m_ringPos + 1) % kWindowSize;
+                            }
+                        } else if (sampleFmt == WasapiSampleFormat::Pcm24) {
+                            constexpr float kScale      = 1.0f / 8388608.0f;
+                            const std::size_t frameBytes = static_cast<std::size_t>(channels) * 3u;
+                            auto readS24 = [](const BYTE* p) -> float {
+                                int32_t v = (static_cast<int32_t>(p[0])) |
+                                            (static_cast<int32_t>(p[1]) << 8) |
+                                            (static_cast<int32_t>(static_cast<int8_t>(p[2])) << 16);
+                                return static_cast<float>(v) * kScale;
+                            };
+                            for (UINT32 i = 0; i < numFrames; ++i) {
+                                const BYTE* base   = data + static_cast<std::size_t>(i) * frameBytes;
+                                float       l      = readS24(base);
+                                float       r      = (channels > 1) ? readS24(base + 3) : l;
+                                m_ringL[m_ringPos] = l;
+                                m_ringR[m_ringPos] = r;
+                                m_ringPos          = (m_ringPos + 1) % kWindowSize;
+                            }
+                        } else if (sampleFmt == WasapiSampleFormat::Pcm32) {
+                            const auto*     s      = reinterpret_cast<const int32_t*>(data);
+                            constexpr float kScale = 1.0f / 2147483648.0f;
+                            for (UINT32 i = 0; i < numFrames; ++i) {
+                                float l            = static_cast<float>(s[i * channels]) * kScale;
+                                float r            = (channels > 1) ? static_cast<float>(s[i * channels + 1]) * kScale : l;
+                                m_ringL[m_ringPos] = l;
+                                m_ringR[m_ringPos] = r;
+                                m_ringPos          = (m_ringPos + 1) % kWindowSize;
                             }
                         }
                     }
-                    PushSamplesOnly(tmpL.data(), tmpR.data(), numFrames);
                 }
 
                 capture->ReleaseBuffer(numFrames);
@@ -597,11 +748,12 @@ void WasapiAudioAnalyzer::CaptureLoop() {
                 }
             }
 
-            WaitHighResMs(hTimer, 2.5);
+            WaitHighResOrStop(hStop, hTimer, allSilent ? 16.0 : 6.5);
         }
 
+        const bool wasDeviceChange = deviceChanged.load(std::memory_order_acquire);
         cleanup();
-        if (m_running.load()) WaitHighResMs(hTimer, deviceChanged ? 25.0 : 250.0);
+        if (m_running.load()) WaitHighResOrStop(hStop, hTimer, wasDeviceChange ? 25.0 : 250.0);
     }
 
     if (hTimer) CloseHandle(hTimer);

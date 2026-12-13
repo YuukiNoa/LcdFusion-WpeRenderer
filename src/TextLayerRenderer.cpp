@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <sstream>
 #include <unordered_map>
 
@@ -106,23 +107,51 @@ std::wstring SystemFontFallback(const std::string& fontSpec) {
     return L"Segoe UI";
 }
 
+uint64_t HashBytes(uint64_t h, const void* data, std::size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+template <typename T>
+uint64_t HashVal(uint64_t h, const T& v) {
+    return HashBytes(h, &v, sizeof(T));
+}
+
+uint64_t HashStr(uint64_t h, const std::string& s) {
+    h = HashVal(h, s.size());
+    return HashBytes(h, s.data(), s.size());
+}
+
 } // namespace
 
 struct TextLayerRenderer::Impl {
-    ULONG_PTR                                        gdiplusToken { 0 };
-    bool                                             gdiplusOk { false };
-    std::unique_ptr<Gdiplus::PrivateFontCollection>  fontCollection;
-    std::unordered_map<std::string, std::wstring>    fontFamilyMap;
-    std::vector<std::vector<uint8_t>>                fontBuffers;
+    ULONG_PTR                                                 gdiplusToken { 0 };
+    bool                                                      gdiplusOk { false };
+    std::unique_ptr<Gdiplus::PrivateFontCollection>           fontCollection;
+    std::unordered_map<std::string, std::wstring>             fontFamilyMap;
+    std::vector<std::vector<uint8_t>>                         fontBuffers;
+    std::unordered_map<std::string, std::unique_ptr<Gdiplus::Font>> fontCache;
 
-    Impl() {
-        Gdiplus::GdiplusStartupInput input;
-        if (Gdiplus::GdiplusStartup(&gdiplusToken, &input, nullptr) == Gdiplus::Ok) {
-            gdiplusOk = true;
-        }
-    }
+    // Cached premultiplied BGRA overlay + tight non-transparent bounding box
+    uint64_t             cachedHash { 0 };
+    bool                 cacheValid { false };
+    uint32_t             cachedW { 0 };
+    uint32_t             cachedH { 0 };
+    std::vector<uint8_t> overlayPbgra;
+    bool                 hasNonZeroPixels { false };
+    uint32_t             dirtyMinX { 0 };
+    uint32_t             dirtyMinY { 0 };
+    uint32_t             dirtyMaxX { 0 };
+    uint32_t             dirtyMaxY { 0 };
+
+    Impl() = default;
 
     ~Impl() {
+        fontCache.clear();
         fontCollection.reset();
         fontBuffers.clear();
         if (gdiplusOk) {
@@ -131,17 +160,40 @@ struct TextLayerRenderer::Impl {
         }
     }
 
+    bool EnsureGdiplusStarted() {
+        if (gdiplusOk) return true;
+        Gdiplus::GdiplusStartupInput input;
+        if (Gdiplus::GdiplusStartup(&gdiplusToken, &input, nullptr) == Gdiplus::Ok) {
+            gdiplusOk = true;
+            if (! fontCollection) {
+                fontCollection = std::make_unique<Gdiplus::PrivateFontCollection>();
+            }
+        }
+        return gdiplusOk;
+    }
+
+    void InvalidateOverlayCache() {
+        cacheValid       = false;
+        cachedHash       = 0;
+        hasNonZeroPixels = false;
+    }
+
     void ResetFonts() {
+        fontCache.clear();
         fontFamilyMap.clear();
         fontCollection.reset();
         fontBuffers.clear();
+        InvalidateOverlayCache();
+        overlayPbgra.clear();
+        cachedW = 0;
+        cachedH = 0;
         if (gdiplusOk) {
             fontCollection = std::make_unique<Gdiplus::PrivateFontCollection>();
         }
     }
 
     void EnsureFontLoaded(const std::string& fontPath, wallpaper::fs::VFS& vfs) {
-        if (! gdiplusOk || fontPath.empty()) return;
+        if (! EnsureGdiplusStarted() || fontPath.empty()) return;
         if (fontFamilyMap.count(fontPath) > 0) return;
 
         std::string lo = ToLowerStr(fontPath);
@@ -218,12 +270,23 @@ struct TextLayerRenderer::Impl {
         fontFamilyMap[fontPath] = SystemFontFallback(fontPath);
     }
 
-    std::unique_ptr<Gdiplus::Font> CreateFontForLayer(const TextLayerState& layer, float pxSize) const {
+    Gdiplus::Font* GetOrCreateFontForLayer(const TextLayerState& layer, float pxSize) {
+        const long        quantHalfPx = std::max<long>(2, std::lround(pxSize * 2.0f));
+        const float       quantPx     = static_cast<float>(quantHalfPx) * 0.5f;
+        const std::string cacheKey    = layer.font + "#" + std::to_string(quantHalfPx);
+
+        auto cit = fontCache.find(cacheKey);
+        if (cit != fontCache.end()) {
+            return cit->second.get();
+        }
+
         std::wstring famName = SystemFontFallback(layer.font);
         auto         it      = fontFamilyMap.find(layer.font);
         if (it != fontFamilyMap.end() && ! it->second.empty()) {
             famName = it->second;
         }
+
+        std::unique_ptr<Gdiplus::Font> created;
 
         // Try private font collection first for embedded TTF/OTF fonts.
         if (fontCollection) {
@@ -236,22 +299,33 @@ struct TextLayerRenderer::Impl {
                     else if (fam.IsStyleAvailable(Gdiplus::FontStyleItalic))
                         style = Gdiplus::FontStyleItalic;
                 }
-                auto f = std::make_unique<Gdiplus::Font>(&fam, pxSize, style, Gdiplus::UnitPixel);
-                if (f->GetLastStatus() == Gdiplus::Ok) return f;
+                auto f = std::make_unique<Gdiplus::Font>(&fam, quantPx, style, Gdiplus::UnitPixel);
+                if (f->GetLastStatus() == Gdiplus::Ok) created = std::move(f);
             }
         }
 
         // Fallback to installed system font
-        Gdiplus::FontFamily sysFam(famName.c_str());
-        if (sysFam.GetLastStatus() == Gdiplus::Ok) {
-            auto f = std::make_unique<Gdiplus::Font>(
-                &sysFam, pxSize, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            if (f->GetLastStatus() == Gdiplus::Ok) return f;
+        if (! created) {
+            Gdiplus::FontFamily sysFam(famName.c_str());
+            if (sysFam.GetLastStatus() == Gdiplus::Ok) {
+                auto f = std::make_unique<Gdiplus::Font>(
+                    &sysFam, quantPx, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                if (f->GetLastStatus() == Gdiplus::Ok) created = std::move(f);
+            }
         }
 
-        Gdiplus::FontFamily defFam(L"Segoe UI");
-        return std::make_unique<Gdiplus::Font>(
-            &defFam, pxSize, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        if (! created) {
+            Gdiplus::FontFamily defFam(L"Segoe UI");
+            created = std::make_unique<Gdiplus::Font>(
+                &defFam, quantPx, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        }
+
+        if (fontCache.size() > 128) {
+            fontCache.clear();
+        }
+        Gdiplus::Font* raw = created.get();
+        fontCache.emplace(cacheKey, std::move(created));
+        return raw;
     }
 };
 
@@ -331,107 +405,205 @@ TextLayerState* TextLayerRenderer::FindByName(const std::string& name) {
 
 void TextLayerRenderer::CompositeOntoBgra(uint8_t* bgra, uint32_t outW, uint32_t outH,
                                           uint32_t stride, double orthoW, double orthoH,
-                                          double camW, double camH) {
-    if (! m_impl || ! m_impl->gdiplusOk || ! bgra || outW == 0 || outH == 0) return;
+                                          double camW, double camH, double renderScale) {
+    if (! m_impl || ! bgra || outW == 0 || outH == 0) return;
     if (! HasVisibleLayers()) return;
     if (camW <= 1.0 || camH <= 1.0) return;
+    if (! m_impl->EnsureGdiplusStarted()) return;
 
-    Gdiplus::Bitmap bmp(static_cast<INT>(outW),
-                        static_cast<INT>(outH),
-                        static_cast<INT>(stride),
-                        PixelFormat32bppARGB,
-                        bgra);
-    Gdiplus::Graphics g(&bmp);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-    g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
-
-    const double safeOrthoW = (orthoW > 1.0) ? orthoW : camW;
-    const double safeOrthoH = (orthoH > 1.0) ? orthoH : camH;
-    const double scaleXOut  = static_cast<double>(outW) / safeOrthoW;
-    const double scaleYOut  = static_cast<double>(outH) / safeOrthoH;
-    // Use geometric mean so text stays legible and proportional across 16:9, 1:1 (480x480),
-    // portrait (360x960), and ultra-wide (1920x462) LCD panels.
-    const double textUnitScale = std::sqrt(scaleXOut * scaleYOut);
-
+    // Compute state hash over all visible text layers and viewport parameters.
+    uint64_t stateHash = 14695981039346656037ULL;
+    stateHash          = HashVal(stateHash, outW);
+    stateHash          = HashVal(stateHash, outH);
+    stateHash          = HashVal(stateHash, orthoW);
+    stateHash          = HashVal(stateHash, orthoH);
+    stateHash          = HashVal(stateHash, camW);
+    stateHash          = HashVal(stateHash, camH);
+    stateHash          = HashVal(stateHash, renderScale);
     for (const auto& layer : m_layers) {
         if (! layer.visible || layer.alpha <= 0.005f || layer.text.empty()) continue;
+        stateHash = HashVal(stateHash, layer.id);
+        stateHash = HashStr(stateHash, layer.text);
+        stateHash = HashStr(stateHash, layer.font);
+        stateHash = HashStr(stateHash, layer.horizontalAlign);
+        stateHash = HashStr(stateHash, layer.verticalAlign);
+        stateHash = HashVal(stateHash, layer.origin);
+        stateHash = HashVal(stateHash, layer.scale);
+        stateHash = HashVal(stateHash, layer.angles);
+        stateHash = HashVal(stateHash, layer.size);
+        stateHash = HashVal(stateHash, layer.color);
+        stateHash = HashVal(stateHash, layer.backgroundColor);
+        stateHash = HashVal(stateHash, layer.pointSize);
+        stateHash = HashVal(stateHash, layer.alpha);
+        stateHash = HashVal(stateHash, layer.padding);
+        stateHash = HashVal(stateHash, layer.opaqueBackground);
+    }
 
-        // Map scene ortho origin proportionally onto the output LCD viewport so corner HUD/clock
-        // layers (e.g. top-left clocks in 16:9 wallpapers) remain visible inside non-16:9 screens
-        // while staying pixel-exact on matching aspect ratios.
-        const double sx = (static_cast<double>(layer.origin[0]) / safeOrthoW) * static_cast<double>(outW);
-        const double sy = (1.0 - static_cast<double>(layer.origin[1]) / safeOrthoH) * static_cast<double>(outH);
+    if (! m_impl->cacheValid || m_impl->cachedHash != stateHash ||
+        m_impl->cachedW != outW || m_impl->cachedH != outH) {
+        const std::size_t overlayStride = static_cast<std::size_t>(outW) * 4u;
+        m_impl->overlayPbgra.assign(overlayStride * outH, 0u);
+        m_impl->cachedW = outW;
+        m_impl->cachedH = outH;
 
-        const float scaleX = std::max(0.01f, std::abs(layer.scale[0]));
-        const float scaleY = std::max(0.01f, std::abs(layer.scale[1]));
-        const float boxW   = std::max(24.0f, static_cast<float>(layer.size[0] * textUnitScale * scaleX));
-        const float boxH   = std::max(18.0f, static_cast<float>(layer.size[1] * textUnitScale * scaleY));
+        const float rs        = static_cast<float>(std::clamp(renderScale, 0.25, 1.0));
+        const float minBoxW   = std::max(6.0f, 24.0f * rs);
+        const float minBoxH   = std::max(5.0f, 18.0f * rs);
+        const float minFontPx = std::max(3.0f, 9.0f * rs);
 
-        // Wallpaper Engine text pointsize corresponds to ~192 DPI (8/3 px per pt in scene ortho units).
-        float fontPx = static_cast<float>(std::max(1.0f, layer.pointSize) * 2.6667 * textUnitScale * scaleY);
-        fontPx       = std::clamp(fontPx, 9.0f, static_cast<float>(outH));
+        Gdiplus::Bitmap bmp(static_cast<INT>(outW),
+                            static_cast<INT>(outH),
+                            static_cast<INT>(overlayStride),
+                            PixelFormat32bppPARGB,
+                            m_impl->overlayPbgra.data());
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
 
-        auto font = m_impl->CreateFontForLayer(layer, fontPx);
-        if (! font) continue;
+        const double safeOrthoW    = (orthoW > 1.0) ? orthoW : camW;
+        const double safeOrthoH    = (orthoH > 1.0) ? orthoH : camH;
+        const double scaleXOut     = static_cast<double>(outW) / safeOrthoW;
+        const double scaleYOut     = static_cast<double>(outH) / safeOrthoH;
+        const double textUnitScale = std::sqrt(scaleXOut * scaleYOut);
 
-        auto toByte = [](float c) -> BYTE {
-            return static_cast<BYTE>(std::clamp(std::lround(c * 255.0f), 0L, 255L));
-        };
-        BYTE a = toByte(layer.alpha);
-        BYTE r = toByte(layer.color[0]);
-        BYTE gr = toByte(layer.color[1]);
-        BYTE b = toByte(layer.color[2]);
+        for (const auto& layer : m_layers) {
+            if (! layer.visible || layer.alpha <= 0.005f || layer.text.empty()) continue;
 
-        Gdiplus::GraphicsState st = g.Save();
-        g.TranslateTransform(static_cast<Gdiplus::REAL>(sx), static_cast<Gdiplus::REAL>(sy));
-        if (std::abs(layer.angles[2]) > 1e-4f) {
-            float deg = -layer.angles[2] * 57.2957795f;
-            g.RotateTransform(deg);
+            const double sx = (static_cast<double>(layer.origin[0]) / safeOrthoW) * static_cast<double>(outW);
+            const double sy = (1.0 - static_cast<double>(layer.origin[1]) / safeOrthoH) * static_cast<double>(outH);
+
+            const float scaleX = std::max(0.01f, std::abs(layer.scale[0]));
+            const float scaleY = std::max(0.01f, std::abs(layer.scale[1]));
+            const float boxW   = std::max(minBoxW, static_cast<float>(layer.size[0] * textUnitScale * scaleX));
+            const float boxH   = std::max(minBoxH, static_cast<float>(layer.size[1] * textUnitScale * scaleY));
+
+            float fontPx = static_cast<float>(std::max(1.0f, layer.pointSize) * 2.6667 * textUnitScale * scaleY);
+            fontPx       = std::clamp(fontPx, minFontPx, static_cast<float>(outH));
+
+            Gdiplus::Font* font = m_impl->GetOrCreateFontForLayer(layer, fontPx);
+            if (! font) continue;
+
+            auto toByte = [](float c) -> BYTE {
+                return static_cast<BYTE>(std::clamp(std::lround(c * 255.0f), 0L, 255L));
+            };
+            BYTE a  = toByte(layer.alpha);
+            BYTE r  = toByte(layer.color[0]);
+            BYTE gr = toByte(layer.color[1]);
+            BYTE b  = toByte(layer.color[2]);
+
+            Gdiplus::GraphicsState st = g.Save();
+            g.TranslateTransform(static_cast<Gdiplus::REAL>(sx), static_cast<Gdiplus::REAL>(sy));
+            if (std::abs(layer.angles[2]) > 1e-4f) {
+                float deg = -layer.angles[2] * 57.2957795f;
+                g.RotateTransform(deg);
+            }
+
+            Gdiplus::StringFormat fmt;
+            const float           padX  = std::max(0.0f, layer.padding) * static_cast<float>(textUnitScale * scaleX);
+            const float           padY  = std::max(0.0f, layer.padding) * static_cast<float>(textUnitScale * scaleY);
+            float                 rectX = -boxW * 0.5f;
+            float                 rectY = -boxH * 0.5f;
+            float                 drawX = 0.0f;
+            float                 drawY = 0.0f;
+
+            if (layer.horizontalAlign == "left") {
+                fmt.SetAlignment(Gdiplus::StringAlignmentNear);
+                rectX = 0.0f;
+                drawX = padX;
+            } else if (layer.horizontalAlign == "right") {
+                fmt.SetAlignment(Gdiplus::StringAlignmentFar);
+                rectX = -boxW;
+                drawX = -padX;
+            } else {
+                fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+                rectX = -boxW * 0.5f;
+            }
+
+            if (layer.verticalAlign == "top") {
+                fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
+                rectY = 0.0f;
+                drawY = padY;
+            } else if (layer.verticalAlign == "bottom") {
+                fmt.SetLineAlignment(Gdiplus::StringAlignmentFar);
+                rectY = -boxH;
+                drawY = -padY;
+            } else {
+                fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                rectY = -boxH * 0.5f;
+            }
+
+            if (layer.opaqueBackground) {
+                Gdiplus::RectF      bgRect(rectX - padX, rectY - padY, boxW + padX * 2.0f, boxH + padY * 2.0f);
+                Gdiplus::SolidBrush bgBrush(Gdiplus::Color(
+                    a, toByte(layer.backgroundColor[0]), toByte(layer.backgroundColor[1]), toByte(layer.backgroundColor[2])));
+                g.FillRectangle(&bgBrush, bgRect);
+            }
+
+            fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsNoWrap);
+
+            std::wstring        wtext = Utf8ToWideText(layer.text);
+            Gdiplus::SolidBrush textBrush(Gdiplus::Color(a, r, gr, b));
+            g.DrawString(wtext.c_str(), -1, font, Gdiplus::PointF(drawX, drawY), &fmt, &textBrush);
+
+            g.Restore(st);
         }
 
-        // Align relative to layer origin using point-based DrawString so text never wraps or clips
-        // inside tight scene.json bounding boxes when limitwidth is disabled.
-        Gdiplus::StringFormat fmt;
-        float rectX = -boxW * 0.5f;
-        float rectY = -boxH * 0.5f;
-
-        if (layer.horizontalAlign == "left") {
-            fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-            rectX = 0.0f;
-        } else if (layer.horizontalAlign == "right") {
-            fmt.SetAlignment(Gdiplus::StringAlignmentFar);
-            rectX = -boxW;
-        } else {
-            fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-            rectX = -boxW * 0.5f;
+        // Compute tight bounding box of non-transparent pixels in the cached overlay.
+        uint32_t minX = outW, minY = outH, maxX = 0, maxY = 0;
+        bool     anyPx = false;
+        for (uint32_t y = 0; y < outH; ++y) {
+            const auto* row32 = reinterpret_cast<const uint32_t*>(
+                m_impl->overlayPbgra.data() + static_cast<std::size_t>(y) * overlayStride);
+            for (uint32_t x = 0; x < outW; ++x) {
+                if ((row32[x] & 0xFF000000u) != 0) {
+                    if (! anyPx) {
+                        minX = maxX = x;
+                        minY = maxY = y;
+                        anyPx       = true;
+                    } else {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
         }
+        m_impl->hasNonZeroPixels = anyPx;
+        m_impl->dirtyMinX        = minX;
+        m_impl->dirtyMinY        = minY;
+        m_impl->dirtyMaxX        = maxX;
+        m_impl->dirtyMaxY        = maxY;
+        m_impl->cachedHash       = stateHash;
+        m_impl->cacheValid       = true;
+    }
 
-        if (layer.verticalAlign == "top") {
-            fmt.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            rectY = 0.0f;
-        } else if (layer.verticalAlign == "bottom") {
-            fmt.SetLineAlignment(Gdiplus::StringAlignmentFar);
-            rectY = -boxH;
-        } else {
-            fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            rectY = -boxH * 0.5f;
+    if (! m_impl->hasNonZeroPixels) return;
+
+    // Fast premultiplied alpha-blend over only the tight non-transparent bounding box.
+    const std::size_t overlayStride = static_cast<std::size_t>(outW) * 4u;
+    for (uint32_t y = m_impl->dirtyMinY; y <= m_impl->dirtyMaxY; ++y) {
+        const uint8_t* srcRow = m_impl->overlayPbgra.data() + static_cast<std::size_t>(y) * overlayStride;
+        uint8_t*       dstRow = bgra + static_cast<std::size_t>(y) * stride;
+        for (uint32_t x = m_impl->dirtyMinX; x <= m_impl->dirtyMaxX; ++x) {
+            const uint8_t* s = srcRow + static_cast<std::size_t>(x) * 4u;
+            const uint32_t a = s[3];
+            if (a == 0) continue;
+            uint8_t* d = dstRow + static_cast<std::size_t>(x) * 4u;
+            if (a == 255) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            } else {
+                const uint32_t invA = 255u - a;
+                d[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, s[0] + ((d[0] * invA + 127u) / 255u)));
+                d[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, s[1] + ((d[1] * invA + 127u) / 255u)));
+                d[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, s[2] + ((d[2] * invA + 127u) / 255u)));
+                d[3] = 255;
+            }
         }
-
-        if (layer.opaqueBackground) {
-            Gdiplus::RectF      bgRect(rectX, rectY, boxW, boxH);
-            Gdiplus::SolidBrush bgBrush(Gdiplus::Color(
-                a, toByte(layer.backgroundColor[0]), toByte(layer.backgroundColor[1]), toByte(layer.backgroundColor[2])));
-            g.FillRectangle(&bgBrush, bgRect);
-        }
-
-        fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoClip | Gdiplus::StringFormatFlagsNoWrap);
-
-        std::wstring        wtext = Utf8ToWideText(layer.text);
-        Gdiplus::SolidBrush textBrush(Gdiplus::Color(a, r, gr, b));
-        g.DrawString(wtext.c_str(), -1, font.get(), Gdiplus::PointF(0.0f, 0.0f), &fmt, &textBrush);
-
-        g.Restore(st);
     }
 }
 
